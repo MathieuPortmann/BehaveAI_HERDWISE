@@ -264,25 +264,91 @@ annotated_frames_map = build_annot_index_map(items)
 
 
 
-# Open video
-root_tmp = tk.Tk(); root_tmp.withdraw()
-initial_dir = clips_dir if os.path.isdir(clips_dir) else os.getcwd()
-video_path = filedialog.askopenfilename(title="Select video file", initialdir=initial_dir)
-root_tmp.destroy()
-if not video_path:
-	print("No video selected. Exiting.")
-	sys.exit(0)
+# ---- Build the pool of all annotatable frames across all videos in clips_dir ----
+
+VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mov', '.mkv')
+
+def build_frame_pool(clips_directory, frame_window):
+	"""
+	Scan all video files in clips_directory and return a list of all
+	annotatable (video_path, frame_number) pairs.
+
+	A frame is annotatable if its index >= frame_window - 1, because the
+	motion engine needs frame_window preceding frames to compute the diff.
+	We also skip the last 2 frames as a safety margin for capture.read().
+	"""
+	pool = []
+	if not os.path.isdir(clips_directory):
+		return pool
+
+	for fname in sorted(os.listdir(clips_directory)):
+		if not fname.lower().endswith(VIDEO_EXTENSIONS):
+			continue
+		vpath = os.path.join(clips_directory, fname)
+		cap = cv2.VideoCapture(vpath)
+		if not cap.isOpened():
+			print(f"Warning: could not open {fname}, skipping.")
+			cap.release()
+			continue
+		n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+		cap.release()
+
+		# Valid range: needs frame_window preceding frames, and a small safety margin at the end
+		first_valid = frame_window - 1
+		last_valid  = n_frames - 3  # safety margin
+
+		if first_valid > last_valid:
+			print(f"Warning: {fname} is too short for the current frameWindow ({n_frames} frames), skipping.")
+			continue
+
+		for fn in range(first_valid, last_valid + 1):
+			pool.append((vpath, fn))
+
+	print(f"Frame pool built: {len(pool)} annotatable frames across {len(set(p for p,_ in pool))} video(s).")
+	return pool
 
 
+def get_unannotated_pool(full_pool, annotation_index):
+	"""
+	Filter full_pool by removing frames that already have an annotation on disk.
+
+	The annotation filenames follow the convention  <video_label>_<frame_number>.jpg
+	so we rebuild the annotated set from the index and exclude matching entries.
+	"""
+	# Build a set of (video_label, frame_number) pairs that are already annotated
+	existing_items = annotation_index.list_images_labels_and_masks()
+	annotated_set = set()
+	for item in existing_items:
+		base = item.get('basename', '')
+		if '_' not in base:
+			continue
+		vlabel, tail = base.rsplit('_', 1)
+		try:
+			annotated_set.add((vlabel, int(tail)))
+		except ValueError:
+			continue
+
+	# Filter the pool: keep only entries not yet annotated
+	unannotated = []
+	for vpath, fn in full_pool:
+		vlabel = os.path.splitext(os.path.basename(vpath))[0]
+		if (vlabel, fn) not in annotated_set:
+			unannotated.append((vpath, fn))
+
+	print(f"Annotated frames: {len(annotated_set)} ; Unannotated frames : {len(unannotated)} ; Total: {len(full_pool)}")
+	return unannotated
 
 
-capture = cv2.VideoCapture(video_path)
-total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-video_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
-video_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+def pick_random_frame(unannotated_pool):
+	"""
+	Pick a random (video_path, frame_number) from the unannotated pool.
+	Returns (None, None) if the pool is empty.
+	"""
+	if not unannotated_pool:
+		return None, None
+	return random.choice(unannotated_pool)
 
 # frameWindow logic
-right_frame_width = max(96, int(video_height / 3))
 frameWindow = 4
 if strategy == 'exponential':
 	if expA > 0.2 or expB > 0.2:
@@ -298,7 +364,42 @@ if strategy == 'exponential':
 
 raw_buf = deque(maxlen=frameWindow)
 frameWindow = frameWindow * (frame_skip + 1)
-frame_number = min(max(frameWindow - 1, 0), total_frames - 1)
+
+
+# ---- Initial random frame selection ----
+
+full_frame_pool = build_frame_pool(clips_dir, frameWindow)
+
+if not full_frame_pool:
+	root_tmp = tk.Tk(); root_tmp.withdraw()
+	messagebox.showinfo("No videos found",
+		f"No valid video files found in:\n{clips_dir}\n\nAdd videos and relaunch.")
+	root_tmp.destroy()
+	sys.exit(0)
+
+unannotated_pool = get_unannotated_pool(full_frame_pool, annotation_index)
+
+if not unannotated_pool:
+	root_tmp = tk.Tk(); root_tmp.withdraw()
+	messagebox.showinfo("All annotated",
+		"All frames in the clips folder have already been annotated!")
+	root_tmp.destroy()
+	sys.exit(0)
+
+video_path, _initial_frame = pick_random_frame(unannotated_pool)
+
+
+capture = cv2.VideoCapture(video_path)
+total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+video_width  = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+video_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+# Apply the randomly chosen frame (overrides the default frameWindow-based value set below)
+# We store it here; frame_number is set a few lines later after frameWindow is computed.
+_random_start_frame = _initial_frame
+
+right_frame_width = max(96, int(video_height / 3))
+frame_number = min(max(_random_start_frame, frameWindow - 1), total_frames - 1)
 frame_updated = True
 
 # state
@@ -1153,6 +1254,60 @@ def save_annotation():
 	annot_count += 1	
 	
 
+def load_next_random_frame(app_instance):
+	"""
+	After saving an annotation, pick the next random unannotated frame.
+	Handles switching to a different video if needed.
+	Updates all relevant global state: video_path, capture, frame_number,
+	video_label, total_frames, video_width, video_height, frame_updated.
+	Closes the app if all frames are annotated.
+	"""
+	global video_path, capture, frame_number, video_label
+	global total_frames, video_width, video_height, frame_updated
+	global annotated_frames_map, items
+
+	# Rebuild the unannotated pool to account for the frame we just saved
+	new_unannotated = get_unannotated_pool(full_frame_pool, annotation_index)
+
+	if not new_unannotated:
+		messagebox.showinfo("All annotated",
+			"Congratulations! All frames have been annotated.")
+		app_instance.root.destroy()
+		return
+
+	new_video_path, new_frame_number = pick_random_frame(new_unannotated)
+
+	# If the new frame is in a different video, close the current capture and open the new one
+	if new_video_path != video_path:
+		capture.release()
+		capture = cv2.VideoCapture(new_video_path)
+		total_frames  = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+		video_width   = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+		video_height  = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+		video_path    = new_video_path
+		video_label   = os.path.splitext(os.path.basename(video_path))[0]
+
+		# Update the window title and the seek bar range to match the new video
+		app_instance.root.title(f"BehaveAI — {os.path.basename(video_path)}")
+		app_instance.seek.configure(to=max(0, total_frames - 1))
+
+	# Clamp the new frame number to the valid range for this video
+	frame_number  = min(max(new_frame_number, frameWindow - 1), total_frames - 1)
+	frame_updated = True
+
+	# Refresh the annotation index map so seek ticks are up to date
+	items = annotation_index.list_images_labels_and_masks()
+	annotated_frames_map = build_annot_index_map(items)
+
+	# Sync the seek slider to the new frame
+	app_instance.seek.set(frame_number)
+	try:
+		app_instance.frame_var.set(f'Frame {frame_number}')
+	except Exception:
+		pass
+	app_instance.draw_seek_ticks()
+
+
 # ---------- Tk UI (composite single-image display) ----------
 class AnnotatorTk:
 	def __init__(self, root):
@@ -1694,18 +1849,9 @@ class AnnotatorTk:
 
 		if ks == 'Return':
 			save_annotation()
-			boxes.clear(); grey_boxes.clear()
-			frame_number = min(frame_number + 1, total_frames - 1)
-			frame_updated = True
-			self.seek.set(frame_number)
-			
-			try:
-				# refresh index and redraw ticks immediately
-				self.refresh_annotation_index_map()
-				self.draw_seek_ticks()
-			except Exception:
-				pass
-			self.redraw()
+			boxes.clear()
+			grey_boxes.clear()
+			load_next_random_frame(self)
 			return
 			
 		if ks == 'Delete':
@@ -1764,16 +1910,9 @@ class AnnotatorTk:
 
 	def key_save(self):
 		save_annotation()
-		boxes.clear(); grey_boxes.clear()
-		global frame_number, frame_updated
-		frame_number = min(frame_number + 1, total_frames - 1)
-		frame_updated = True
-		self.seek.set(frame_number)
-		try:
-			self.refresh_annotation_index_map()
-			self.draw_seek_ticks()
-		except Exception:
-			pass
+		boxes.clear()
+		grey_boxes.clear()
+		load_next_random_frame(self)
 	
 
 	def redraw(self, temp_rect=None):
