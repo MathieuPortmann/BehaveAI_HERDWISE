@@ -426,6 +426,31 @@ class SettingsEditorApp(tk.Tk):
 		self.input_dir_var = tk.StringVar()
 		self.output_dir_var = tk.StringVar()
 
+		# Data augmentation parameters
+		self.aug_global_prob_var = tk.DoubleVar(value=0)
+		self.aug_brightness_range_var = tk.StringVar(value='0.8,1.2')
+		self.aug_brightness_prob_var = tk.DoubleVar(value=0)
+		self.aug_contrast_range_var = tk.StringVar(value='0.8,1.2')
+		self.aug_contrast_prob_var = tk.DoubleVar(value=0)
+		self.aug_saturation_range_var = tk.StringVar(value='0.8,1.2')
+		self.aug_saturation_prob_var = tk.DoubleVar(value=0)
+		self.aug_hue_range_var = tk.StringVar(value='-15,15')
+		self.aug_hue_prob_var = tk.DoubleVar(value=0)
+		self.aug_sharpness_range_var = tk.StringVar(value='0.8,1.5')
+		self.aug_sharpness_prob_var = tk.DoubleVar(value=0)
+		self.aug_blur_range_var = tk.StringVar(value='1,3')
+		self.aug_blur_prob_var = tk.DoubleVar(value=0)
+		self.aug_noise_range_var = tk.StringVar(value='0,25')
+		self.aug_noise_prob_var = tk.DoubleVar(value=0)
+		self.aug_shear_range_var = tk.StringVar(value='-0.1,0.1')
+		self.aug_shear_prob_var = tk.DoubleVar(value=0)
+		self.aug_flip_h_options_var = tk.StringVar(value='True,False')
+		self.aug_flip_h_prob_var = tk.DoubleVar(value=0)
+		self.aug_flip_v_options_var = tk.StringVar(value='True,False')
+		self.aug_flip_v_prob_var = tk.DoubleVar(value=0.)
+		self.aug_temperature_range_var = tk.StringVar(value='0,10')
+		self.aug_temperature_prob_var = tk.DoubleVar(value=0)
+
 		self.cfg = configparser.ConfigParser()
 		self.cfg.optionxform = str  # preserve case
 
@@ -679,6 +704,78 @@ class SettingsEditorApp(tk.Tk):
 		_path_row(tab_paths, 'Batch video input directory',  self.input_dir_var, 1)
 		_path_row(tab_paths, 'Batch video output directory', self.output_dir_var, 2)
 	
+		# TAB 2: Video sampling parameters
+		tab6 = ttk.Frame(notebook)
+		notebook.add(tab6, text='Data augmentation')
+
+		ttk.Label(tab6, text='Global augmentation probability').grid(row=2, column=0, sticky='w', padx=8, pady=6)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_global_prob_var, width=8, command=self._set_dirty).grid(row=2, column=1, sticky='w', padx=8)
+
+		# Brightness
+		ttk.Label(tab6, text='Brightness (range)').grid(row=3, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_brightness_range_var, width=12).grid(row=3, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Brightness (probability)').grid(row=3, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_brightness_prob_var, width=8, command=self._set_dirty).grid(row=3, column=3, sticky='w', padx=8)
+
+		# Contrast
+		ttk.Label(tab6, text='Contrast (range)').grid(row=4, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_contrast_range_var, width=12).grid(row=4, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Contrast (probability)').grid(row=4, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_contrast_prob_var, width=8, command=self._set_dirty).grid(row=4, column=3, sticky='w', padx=8)
+
+		# Saturation
+		ttk.Label(tab6, text='Saturation (range)').grid(row=5, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_saturation_range_var, width=12).grid(row=5, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Saturation (probability)').grid(row=5, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_saturation_prob_var, width=8, command=self._set_dirty).grid(row=5, column=3, sticky='w', padx=8)
+
+		# Hue
+		ttk.Label(tab6, text='Hue (range)').grid(row=6, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_hue_range_var, width=12).grid(row=6, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Hue (probability)').grid(row=6, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_hue_prob_var, width=8, command=self._set_dirty).grid(row=6, column=3, sticky='w', padx=8)
+
+		# Sharpness
+		ttk.Label(tab6, text='Sharpness (range)').grid(row=7, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_sharpness_range_var, width=12).grid(row=7, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Sharpness (probability)').grid(row=7, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_sharpness_prob_var, width=8, command=self._set_dirty).grid(row=7, column=3, sticky='w', padx=8)
+
+		# Blur
+		ttk.Label(tab6, text='Blur (range)').grid(row=8, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_blur_range_var, width=12).grid(row=8, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Blur (probability)').grid(row=8, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_blur_prob_var, width=8, command=self._set_dirty).grid(row=8, column=3, sticky='w', padx=8)
+
+		# Noise
+		ttk.Label(tab6, text='Noise (range)').grid(row=9, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_noise_range_var, width=12).grid(row=9, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Noise (probability)').grid(row=9, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_noise_prob_var, width=8, command=self._set_dirty).grid(row=9, column=3, sticky='w', padx=8)
+
+		# Shear
+		ttk.Label(tab6, text='Shear (range)').grid(row=10, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_shear_range_var, width=12).grid(row=10, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Shear (probability)').grid(row=10, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_shear_prob_var, width=8, command=self._set_dirty).grid(row=10, column=3, sticky='w', padx=8)
+
+		# Horizontal Flip
+		ttk.Label(tab6, text='Horizontal Flip (options)').grid(row=11, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_flip_h_options_var, width=12).grid(row=11, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Horizontal Flip (probability)').grid(row=11, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_flip_h_prob_var, width=8, command=self._set_dirty).grid(row=11, column=3, sticky='w', padx=8)
+
+		# Vertical Flip
+		ttk.Label(tab6, text='Vertical Flip (options)').grid(row=12, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_flip_v_options_var, width=12).grid(row=12, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Vertical Flip (probability)').grid(row=12, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_flip_v_prob_var, width=8, command=self._set_dirty).grid(row=12, column=3, sticky='w', padx=8)
+
+		# Temperature
+		ttk.Label(tab6, text='Temperature (range)').grid(row=13, column=0, sticky='w', padx=8, pady=4)
+		ttk.Entry(tab6, textvariable=self.aug_temperature_range_var, width=12).grid(row=13, column=1, sticky='w', padx=8)
+		ttk.Label(tab6, text='Temperature (probability)').grid(row=13, column=2, sticky='w', padx=8, pady=4)
+		ttk.Spinbox(tab6, from_=0.0, to=1.0, increment=0.05, textvariable=self.aug_temperature_prob_var, width=8, command=self._set_dirty).grid(row=13, column=3, sticky='w', padx=8)
 
 		# TAB 2: Motion-from-colour strategy
 		tab2 = ttk.Frame(notebook)
@@ -713,7 +810,7 @@ class SettingsEditorApp(tk.Tk):
 		self.frame_skip_var = tk.IntVar(value=0)
 		ttk.Spinbox(tab2, from_=0, to=10000, textvariable=self.frame_skip_var, width=8, command=self._set_dirty).grid(row=6, column=1, sticky='w', padx=8)
 
-		# TAB 3: Model type
+		# TAB 4: Model type
 		tab3 = ttk.Frame(notebook)
 		notebook.add(tab3, text='Model type')
 
@@ -765,7 +862,7 @@ class SettingsEditorApp(tk.Tk):
 		self._update_box_shape_dependent_widgets()
 
 
-		# TAB 4: Tracking
+		# TAB 5: Tracking
 		tab4 = ttk.Frame(notebook)
 		notebook.add(tab4, text='Tracking')
 
@@ -803,7 +900,7 @@ class SettingsEditorApp(tk.Tk):
 		self.kalman_meas_var = tk.DoubleVar(value=0.1)
 		ttk.Entry(tab4, textvariable=self.kalman_meas_var).grid(row=8, column=1, sticky='w', padx=8)
 
-		# TAB 5: Display
+		# TAB 6: Display
 		tab5 = ttk.Frame(notebook)
 		notebook.add(tab5, text='Display Settings')
 
@@ -949,6 +1046,30 @@ class SettingsEditorApp(tk.Tk):
 			self.kalman_pos_var.set(0.05)
 			self.kalman_vel_var.set(0.1)
 			self.kalman_meas_var.set(0.1)
+
+		self.aug_global_prob_var.set(float(d.get('aug_global_probability', fallback='0')))
+		self.aug_brightness_range_var.set(d.get('aug_brightness_range', fallback='0.8,1.2'))
+		self.aug_brightness_prob_var.set(float(d.get('aug_brightness_probability', fallback='0')))
+		self.aug_contrast_range_var.set(d.get('aug_contrast_range', fallback='0.8,1.2'))
+		self.aug_contrast_prob_var.set(float(d.get('aug_contrast_probability', fallback='0')))
+		self.aug_saturation_range_var.set(d.get('aug_saturation_range', fallback='0.8,1.2'))
+		self.aug_saturation_prob_var.set(float(d.get('aug_saturation_probability', fallback='0')))
+		self.aug_hue_range_var.set(d.get('aug_hue_range', fallback='-15,15'))
+		self.aug_hue_prob_var.set(float(d.get('aug_hue_probability', fallback='0')))
+		self.aug_sharpness_range_var.set(d.get('aug_sharpness_range', fallback='0.8,1.5'))
+		self.aug_sharpness_prob_var.set(float(d.get('aug_sharpness_probability', fallback='0')))
+		self.aug_blur_range_var.set(d.get('aug_blur_range', fallback='1,3'))
+		self.aug_blur_prob_var.set(float(d.get('aug_blur_probability', fallback='0')))
+		self.aug_noise_range_var.set(d.get('aug_noise_range', fallback='0,25'))
+		self.aug_noise_prob_var.set(float(d.get('aug_noise_probability', fallback='0')))
+		self.aug_shear_range_var.set(d.get('aug_shear_range', fallback='-0.1,0.1'))
+		self.aug_shear_prob_var.set(float(d.get('aug_shear_probability', fallback='0')))
+		self.aug_flip_h_options_var.set(d.get('aug_flip_h_options', fallback='True,False'))
+		self.aug_flip_h_prob_var.set(float(d.get('aug_flip_h_probability', fallback='0')))
+		self.aug_flip_v_options_var.set(d.get('aug_flip_v_options', fallback='True,False'))
+		self.aug_flip_v_prob_var.set(float(d.get('aug_flip_v_probability', fallback='0')))
+		self.aug_temperature_range_var.set(d.get('aug_temperature_range', fallback='0,10'))
+		self.aug_temperature_prob_var.set(float(d.get('aug_temperature_probability', fallback='0')))
 
 		self._set_dirty(False)
 
@@ -1226,6 +1347,31 @@ class SettingsEditorApp(tk.Tk):
 		new_default['font_size'] = str(self.font_size_var.get())
 		new_default['val_frequency'] = str(self.val_frequency_var.get())
 	
+		# Data augmentation parameters
+		new_default['aug_global_probability'] = str(self.aug_global_prob_var.get())
+		new_default['aug_brightness_range'] = self.aug_brightness_range_var.get()
+		new_default['aug_brightness_probability'] = str(self.aug_brightness_prob_var.get())
+		new_default['aug_contrast_range'] = self.aug_contrast_range_var.get()
+		new_default['aug_contrast_probability'] = str(self.aug_contrast_prob_var.get())
+		new_default['aug_saturation_range'] = self.aug_saturation_range_var.get()
+		new_default['aug_saturation_probability'] = str(self.aug_saturation_prob_var.get())
+		new_default['aug_hue_range'] = self.aug_hue_range_var.get()
+		new_default['aug_hue_probability'] = str(self.aug_hue_prob_var.get())
+		new_default['aug_sharpness_range'] = self.aug_sharpness_range_var.get()
+		new_default['aug_sharpness_probability'] = str(self.aug_sharpness_prob_var.get())
+		new_default['aug_blur_range'] = self.aug_blur_range_var.get()
+		new_default['aug_blur_probability'] = str(self.aug_blur_prob_var.get())
+		new_default['aug_noise_range'] = self.aug_noise_range_var.get()
+		new_default['aug_noise_probability'] = str(self.aug_noise_prob_var.get())
+		new_default['aug_shear_range'] = self.aug_shear_range_var.get()
+		new_default['aug_shear_probability'] = str(self.aug_shear_prob_var.get())
+		new_default['aug_flip_h_options'] = self.aug_flip_h_options_var.get()
+		new_default['aug_flip_h_probability'] = str(self.aug_flip_h_prob_var.get())
+		new_default['aug_flip_v_options'] = self.aug_flip_v_options_var.get()
+		new_default['aug_flip_v_probability'] = str(self.aug_flip_v_prob_var.get())
+		new_default['aug_temperature_range'] = self.aug_temperature_range_var.get()
+		new_default['aug_temperature_probability'] = str(self.aug_temperature_prob_var.get())
+
 		# motion strategy
 		new_default['strategy'] = self.strategy_var.get()
 		new_default['chromatic_tail_only'] = str(self.chromatic_tail_only_var.get()).lower()
