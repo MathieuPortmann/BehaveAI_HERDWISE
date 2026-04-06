@@ -1153,4 +1153,12 @@ def process_video(file):
 
 if __name__ == '__main__':
 	for vid in glob.glob(os.path.join(input_folder, "*.*")):
-		process_video(vid)
+			process_video(vid)
+
+		# Auto-launch activity budget after all videos are processed
+		try:
+			from BehaveAI_activity_budget import run_activity_budget
+			print("\nLaunching activity budget analysis...")
+			run_activity_budget(config_path)
+		except Exception as e:
+			print(f"Activity budget analysis failed: {e}")
