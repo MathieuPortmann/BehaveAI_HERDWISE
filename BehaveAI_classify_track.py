@@ -684,481 +684,482 @@ def _disambiguate_head_tail(crop_img, head, tail, width, primary_class, is_motio
 	return bg.best_head_tail_orientation(crop_img, head, tail, width, lambda img: _orient_conf(model, img))
 
 
-#-------CHECK PRIMARY MODEL EXISTS----------
-if primary_static_classes[0] != '0':
-	maybe_retrain('primary static', primary_static_yaml_path, primary_static_project_path, 
-		primary_static_model_path, primary_classifier, primary_epochs, 640)
-
-
-if primary_motion_classes[0] != '0':
-	maybe_retrain('primary motion', primary_motion_yaml_path, primary_motion_project_path, 
-		primary_motion_model_path, primary_classifier, primary_epochs, 640)
-
-
-# --- PARAMETERS -----------------------------------------------------------
-
-expA2 = 1 - expA
-expB2 = 1 - expB
-
-#input_folder = "./input/"
-#output_folder = "./output/"
-
-progress_update = 10 # print progress every n frames
-
-iou = bg.iou  # shared axis-aligned overlap-proportion helper (box_geometry.py)
-	
-
-# --- MAIN PROCESSING -----------------------------------------------------
-def process_video(file):
-	os.makedirs(output_folder, exist_ok=True)
-	base = os.path.splitext(os.path.basename(file))[0]
-	cap = cv2.VideoCapture(file)
-	total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-	if not cap.isOpened(): return
-	w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)*scale_factor)
-	h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)*scale_factor)
-	fps = cap.get(cv2.CAP_PROP_FPS)
-	writer = cv2.VideoWriter(
-		os.path.join(output_folder, base + "_detected.mp4"),
-		cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h)
-	)
-
-	detect_task = "obb" if oriented else "detect"
-
+if __name__ == '__main__':
+	#-------CHECK PRIMARY MODEL EXISTS----------
 	if primary_static_classes[0] != '0':
-		if use_ncnn == 'true':
-			model_static = load_model_with_ncnn_preference(primary_static_model_path, detect_task)
-		else:
-			model_static = YOLO(primary_static_model_path)
+		maybe_retrain('primary static', primary_static_yaml_path, primary_static_project_path, 
+			primary_static_model_path, primary_classifier, primary_epochs, 640)
+
 
 	if primary_motion_classes[0] != '0':
-		if use_ncnn == 'true':
-			model_motion = load_model_with_ncnn_preference(primary_motion_model_path, detect_task)
-		else:
-			model_motion = YOLO(primary_motion_model_path)
-		
-		
-	tracker = KalmanTracker(match_distance_ratio, delete_after_missed,
-							 process_noise_pos_ratio, process_noise_vel_ratio, measurement_noise_ratio,
-							 merge_aware=merge_aware, frames_per_step=frame_skip + 1)
+		maybe_retrain('primary motion', primary_motion_yaml_path, primary_motion_project_path, 
+			primary_motion_model_path, primary_classifier, primary_epochs, 640)
 
-	prev_frames, frame_idx = None, 0
-	csv_file = open(os.path.join(output_folder, base + "_tracking.csv"), 'w', newline='')
-	csv_writer = csv.writer(csv_file)
-	# Updated CSV header with four streams
-	csv_header = [
-		"frame", "id", "x", "y",
-		"primary_static_class", "primary_static_conf",
-		"primary_motion_class", "primary_motion_conf",
-		"secondary_static_class", "secondary_static_conf",
-		"secondary_motion_class", "secondary_motion_conf"
-	]
-	if oriented:
-		csv_header += ["angle_deg", "width", "length"]
-	csv_writer.writerow(csv_header)
 
-	print(f"Processing video: {file}")
-	print('Initialising')
-	current_frame = 0
-	print_tick = 0
-	start_time = time.time()
+	# --- PARAMETERS -----------------------------------------------------------
 
-	frame_count = 0
+	expA2 = 1 - expA
+	expB2 = 1 - expB
+
+	#input_folder = "./input/"
+	#output_folder = "./output/"
+
+	progress_update = 10 # print progress every n frames
+
+	iou = bg.iou  # shared axis-aligned overlap-proportion helper (box_geometry.py)
 	
-	while True:
-		ret, raw_frame = cap.read()
-		if not ret: break
-		frame_idx += 1
-		if frame_count == 0:
-			if scale_factor != 1.0:
-				raw_frame = cv2.resize(raw_frame, None, fx=scale_factor, fy=scale_factor)
-			gray = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2GRAY)
-			frame = raw_frame.copy()
-			if prev_frames is None:
-				prev_frames = [gray.copy() for _ in range(3)]
-				continue
+
+	# --- MAIN PROCESSING -----------------------------------------------------
+	def process_video(file):
+		os.makedirs(output_folder, exist_ok=True)
+		base = os.path.splitext(os.path.basename(file))[0]
+		cap = cv2.VideoCapture(file)
+		total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+		if not cap.isOpened(): return
+		w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)*scale_factor)
+		h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)*scale_factor)
+		fps = cap.get(cv2.CAP_PROP_FPS)
+		writer = cv2.VideoWriter(
+			os.path.join(output_folder, base + "_detected.mp4"),
+			cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h)
+		)
+
+		detect_task = "obb" if oriented else "detect"
+
+		if primary_static_classes[0] != '0':
+			if use_ncnn == 'true':
+				model_static = load_model_with_ncnn_preference(primary_static_model_path, detect_task)
+			else:
+				model_static = YOLO(primary_static_model_path)
+
+		if primary_motion_classes[0] != '0':
+			if use_ncnn == 'true':
+				model_motion = load_model_with_ncnn_preference(primary_motion_model_path, detect_task)
+			else:
+				model_motion = YOLO(primary_motion_model_path)
+		
+		
+		tracker = KalmanTracker(match_distance_ratio, delete_after_missed,
+								 process_noise_pos_ratio, process_noise_vel_ratio, measurement_noise_ratio,
+								 merge_aware=merge_aware, frames_per_step=frame_skip + 1)
+
+		prev_frames, frame_idx = None, 0
+		csv_file = open(os.path.join(output_folder, base + "_tracking.csv"), 'w', newline='')
+		csv_writer = csv.writer(csv_file)
+		# Updated CSV header with four streams
+		csv_header = [
+			"frame", "id", "x", "y",
+			"primary_static_class", "primary_static_conf",
+			"primary_motion_class", "primary_motion_conf",
+			"secondary_static_class", "secondary_static_conf",
+			"secondary_motion_class", "secondary_motion_conf"
+		]
+		if oriented:
+			csv_header += ["angle_deg", "width", "length"]
+		csv_writer.writerow(csv_header)
+
+		print(f"Processing video: {file}")
+		print('Initialising')
+		current_frame = 0
+		print_tick = 0
+		start_time = time.time()
+
+		frame_count = 0
+	
+		while True:
+			ret, raw_frame = cap.read()
+			if not ret: break
+			frame_idx += 1
+			if frame_count == 0:
+				if scale_factor != 1.0:
+					raw_frame = cv2.resize(raw_frame, None, fx=scale_factor, fy=scale_factor)
+				gray = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2GRAY)
+				frame = raw_frame.copy()
+				if prev_frames is None:
+					prev_frames = [gray.copy() for _ in range(3)]
+					continue
 			
-			# only process motion information if necessary
-			if primary_motion_classes[0] != '0':
+				# only process motion information if necessary
+				if primary_motion_classes[0] != '0':
 	
-				diffs = [cv2.absdiff(prev_frames[j], gray) for j in range(3)]
+					diffs = [cv2.absdiff(prev_frames[j], gray) for j in range(3)]
 				
-				if strategy == 'exponential':
-					prev_frames[0] = gray
-					prev_frames[1] = cv2.addWeighted(prev_frames[1], expA, gray, expA2, 0)
-					prev_frames[2] = cv2.addWeighted(prev_frames[2], expB, gray, expB2, 0)
-				elif strategy == 'sequential':
-					prev_frames[2] = prev_frames[1]
-					prev_frames[1] = prev_frames[0]
-					prev_frames[0] = gray
+					if strategy == 'exponential':
+						prev_frames[0] = gray
+						prev_frames[1] = cv2.addWeighted(prev_frames[1], expA, gray, expA2, 0)
+						prev_frames[2] = cv2.addWeighted(prev_frames[2], expB, gray, expB2, 0)
+					elif strategy == 'sequential':
+						prev_frames[2] = prev_frames[1]
+						prev_frames[1] = prev_frames[0]
+						prev_frames[0] = gray
 
 
-				if chromatic_tail_only == 'true':
-					tb = cv2.subtract(diffs[0], diffs[1])	
-					tr = cv2.subtract(diffs[2], diffs[1])
-					tg = cv2.subtract(diffs[1], diffs[0])
+					if chromatic_tail_only == 'true':
+						tb = cv2.subtract(diffs[0], diffs[1])	
+						tr = cv2.subtract(diffs[2], diffs[1])
+						tg = cv2.subtract(diffs[1], diffs[0])
 							
-					blue = cv2.addWeighted(gray, lum_weight, tb, rgb_multipliers[2], motion_threshold)
-					green = cv2.addWeighted(gray, lum_weight, tg, rgb_multipliers[1], motion_threshold)
-					red = cv2.addWeighted(gray, lum_weight, tr, rgb_multipliers[0], motion_threshold)
-				else:
-					blue = cv2.addWeighted(gray, lum_weight, diffs[0], rgb_multipliers[2], motion_threshold)
-					green = cv2.addWeighted(gray, lum_weight, diffs[1], rgb_multipliers[1], motion_threshold)
-					red = cv2.addWeighted(gray, lum_weight, diffs[2], rgb_multipliers[0], motion_threshold)
+						blue = cv2.addWeighted(gray, lum_weight, tb, rgb_multipliers[2], motion_threshold)
+						green = cv2.addWeighted(gray, lum_weight, tg, rgb_multipliers[1], motion_threshold)
+						red = cv2.addWeighted(gray, lum_weight, tr, rgb_multipliers[0], motion_threshold)
+					else:
+						blue = cv2.addWeighted(gray, lum_weight, diffs[0], rgb_multipliers[2], motion_threshold)
+						green = cv2.addWeighted(gray, lum_weight, diffs[1], rgb_multipliers[1], motion_threshold)
+						red = cv2.addWeighted(gray, lum_weight, diffs[2], rgb_multipliers[0], motion_threshold)
 
-				motion_image = cv2.merge((blue, green, red)).astype(np.uint8)
+					motion_image = cv2.merge((blue, green, red)).astype(np.uint8)
 	
-			# Collect all primary detections
-			all_detections = []
+				# Collect all primary detections
+				all_detections = []
 			
-			# Primary static detection
-			if primary_static_classes[0] != '0':
-				results_static = model_static.predict(frame, conf=primary_conf_thresh, verbose=False)
-				if oriented:
-					obb = results_static[0].obb
-					if obb is not None:
-						for obb_box in obb:
-							class_idx = int(obb_box.cls[0])
+				# Primary static detection
+				if primary_static_classes[0] != '0':
+					results_static = model_static.predict(frame, conf=primary_conf_thresh, verbose=False)
+					if oriented:
+						obb = results_static[0].obb
+						if obb is not None:
+							for obb_box in obb:
+								class_idx = int(obb_box.cls[0])
+								class_name = primary_static_classes[class_idx]
+								conf = float(obb_box.conf[0])
+								coords = tuple(map(int, obb_box.xyxy[0].tolist()))
+								cx_, cy_, bw_, bh_, angle_ = [float(v) for v in obb_box.xywhr[0]]
+								head, tail, width = bg.head_tail_width_from_xywhr_rad(cx_, cy_, bw_, bh_, angle_)
+								head, tail, width = _disambiguate_head_tail(frame, head, tail, width, class_name, is_motion=False)
+								all_detections.append({
+									'coords': coords,
+									'primary_class': class_name,
+									'primary_conf': conf,
+									'source': 'static',
+									'primary_class_combined': '',
+									'primary_conf_combined': 0.0,
+									'head': head, 'tail': tail, 'width': width,
+								})
+					else:
+						for box in results_static[0].boxes:
+							coords = tuple(map(int, box.xyxy[0].tolist()))
+							class_idx = int(box.cls[0])
 							class_name = primary_static_classes[class_idx]
-							conf = float(obb_box.conf[0])
-							coords = tuple(map(int, obb_box.xyxy[0].tolist()))
-							cx_, cy_, bw_, bh_, angle_ = [float(v) for v in obb_box.xywhr[0]]
-							head, tail, width = bg.head_tail_width_from_xywhr_rad(cx_, cy_, bw_, bh_, angle_)
-							head, tail, width = _disambiguate_head_tail(frame, head, tail, width, class_name, is_motion=False)
+							conf = float(box.conf[0])
 							all_detections.append({
 								'coords': coords,
 								'primary_class': class_name,
 								'primary_conf': conf,
 								'source': 'static',
 								'primary_class_combined': '',
-								'primary_conf_combined': 0.0,
-								'head': head, 'tail': tail, 'width': width,
+								'primary_conf_combined': 0.0
 							})
-				else:
-					for box in results_static[0].boxes:
-						coords = tuple(map(int, box.xyxy[0].tolist()))
-						class_idx = int(box.cls[0])
-						class_name = primary_static_classes[class_idx]
-						conf = float(box.conf[0])
-						all_detections.append({
-							'coords': coords,
-							'primary_class': class_name,
-							'primary_conf': conf,
-							'source': 'static',
-							'primary_class_combined': '',
-							'primary_conf_combined': 0.0
-						})
 
-			# Primary motion detection
-			if primary_motion_classes[0] != '0':
-				results_motion = model_motion.predict(motion_image, conf=primary_conf_thresh, verbose=False)
-				if oriented:
-					obb = results_motion[0].obb
-					if obb is not None:
-						for obb_box in obb:
-							class_idx = int(obb_box.cls[0])
+				# Primary motion detection
+				if primary_motion_classes[0] != '0':
+					results_motion = model_motion.predict(motion_image, conf=primary_conf_thresh, verbose=False)
+					if oriented:
+						obb = results_motion[0].obb
+						if obb is not None:
+							for obb_box in obb:
+								class_idx = int(obb_box.cls[0])
+								class_name = primary_motion_classes[class_idx]
+								conf = float(obb_box.conf[0])
+								coords = tuple(map(int, obb_box.xyxy[0].tolist()))
+								cx_, cy_, bw_, bh_, angle_ = [float(v) for v in obb_box.xywhr[0]]
+								head, tail, width = bg.head_tail_width_from_xywhr_rad(cx_, cy_, bw_, bh_, angle_)
+								head, tail, width = _disambiguate_head_tail(motion_image, head, tail, width, class_name, is_motion=True)
+								all_detections.append({
+									'coords': coords,
+									'primary_class': class_name,
+									'primary_conf': conf,
+									'source': 'motion',
+									'primary_class_combined': '',
+									'primary_conf_combined': 0.0,
+									'head': head, 'tail': tail, 'width': width,
+								})
+					else:
+						for box in results_motion[0].boxes:
+							coords = tuple(map(int, box.xyxy[0].tolist()))
+							class_idx = int(box.cls[0])
 							class_name = primary_motion_classes[class_idx]
-							conf = float(obb_box.conf[0])
-							coords = tuple(map(int, obb_box.xyxy[0].tolist()))
-							cx_, cy_, bw_, bh_, angle_ = [float(v) for v in obb_box.xywhr[0]]
-							head, tail, width = bg.head_tail_width_from_xywhr_rad(cx_, cy_, bw_, bh_, angle_)
-							head, tail, width = _disambiguate_head_tail(motion_image, head, tail, width, class_name, is_motion=True)
+							conf = float(box.conf[0])
 							all_detections.append({
 								'coords': coords,
 								'primary_class': class_name,
 								'primary_conf': conf,
 								'source': 'motion',
 								'primary_class_combined': '',
-								'primary_conf_combined': 0.0,
-								'head': head, 'tail': tail, 'width': width,
+								'primary_conf_combined': 0.0
 							})
-				else:
-					for box in results_motion[0].boxes:
-						coords = tuple(map(int, box.xyxy[0].tolist()))
-						class_idx = int(box.cls[0])
-						class_name = primary_motion_classes[class_idx]
-						conf = float(box.conf[0])
-						all_detections.append({
-							'coords': coords,
-							'primary_class': class_name,
-							'primary_conf': conf,
-							'source': 'motion',
-							'primary_class_combined': '',
-							'primary_conf_combined': 0.0
-						})
 	
 	
-			# Merge detections from the static/motion streams into one per physical object,
-			# respecting dominant_source - shared with BehaveAI_live.py and the annotation
-			# tool's auto-annotate so the rule behaves identically everywhere (box_geometry.py)
-			merged_detections = bg.merge_source_detections(all_detections, centroid_merge_ratio, iou_thresh, dominant_source)
+				# Merge detections from the static/motion streams into one per physical object,
+				# respecting dominant_source - shared with BehaveAI_live.py and the annotation
+				# tool's auto-annotate so the rule behaves identically everywhere (box_geometry.py)
+				merged_detections = bg.merge_source_detections(all_detections, centroid_merge_ratio, iou_thresh, dominant_source)
 	
 	
 	
-			# Run secondary classification on each primary detection
-			processed_detections = []
-			for det in merged_detections:
-				coords = det['coords']
-				primary_class = det['primary_class']
-				primary_conf = det['primary_conf']
-				source = det['source']
-				primary_class_combined = det['primary_class_combined']
-				primary_conf_combined = det['primary_conf_combined']
+				# Run secondary classification on each primary detection
+				processed_detections = []
+				for det in merged_detections:
+					coords = det['coords']
+					primary_class = det['primary_class']
+					primary_conf = det['primary_conf']
+					source = det['source']
+					primary_class_combined = det['primary_class_combined']
+					primary_conf_combined = det['primary_conf_combined']
 	
 				
-				if source == 'static':
-					det['primary_static_class'] = primary_class
-					det['primary_static_conf'] = primary_conf
-					det['primary_motion_class'] = primary_class_combined
-					det['primary_motion_conf'] = primary_conf_combined
-				else:
-					det['primary_motion_class'] = primary_class
-					det['primary_motion_conf'] = primary_conf
-					det['primary_static_class'] = primary_class_combined
-					det['primary_static_conf'] = primary_conf_combined
-	
-				if hierarchical_mode:
-					x1, y1, x2, y2 = coords
-					
-					# Determine which secondary model to use based on source and configuration
-					sec_model = None
-					sec_classes = []
-					crop_img = None
-					
 					if source == 'static':
-						# Use static secondary model if configured
-						if len(secondary_static_classes) >= 2:
-							sec_model = secondary_static_models.get(primary_class, None)
-							sec_classes = secondary_static_classes
-							crop_img = frame
-						# Fallback to motion secondary model if static not available
-						elif len(secondary_motion_classes) >= 2:
-							sec_model = secondary_motion_models.get(primary_class, None)
-							sec_classes = secondary_motion_classes
-							crop_img = motion_image if primary_motion_classes[0] != '0' else frame
-					else:  # motion source
-						# Use motion secondary model if configured
-						if len(secondary_motion_classes) >= 2:
-							sec_model = secondary_motion_models.get(primary_class, None)
-							sec_classes = secondary_motion_classes
-							crop_img = motion_image
-						# Fallback to static secondary model if motion not available
-						elif len(secondary_static_classes) >= 2:
-							sec_model = secondary_static_models.get(primary_class, None)
-							sec_classes = secondary_static_classes
-							crop_img = frame
-					
-					# Get the cropped region
-					crop = None
-					if crop_img is not None:
-						if oriented and det.get('head') is not None:
-							corners = bg.corners_from_head_tail_width(det['head'], det['tail'], det['width'])
-							crop = bg.crop_black_masked(crop_img, corners)
-						else:
-							crop = crop_img[y1:y2, x1:x2]
-
-					secondary_class = primary_class
-					secondary_conf = 1.0
-					
-					# Run secondary classification if we have a model and valid crop
-					if sec_model and crop is not None and crop.size > 0:
-						sec_results = sec_model.predict(crop, verbose=False)
-						if sec_results[0].probs is not None:
-							secondary_class_idx = sec_results[0].probs.top1
-							secondary_conf = sec_results[0].probs.top1conf.item()
-							secondary_class = sec_model.names[secondary_class_idx]
-	
-					# Add secondary results to detection
-					if source == 'static':
-						det['secondary_static_class'] = secondary_class
-						det['secondary_static_conf'] = secondary_conf
-					else:  # motion source
-						det['secondary_motion_class'] = secondary_class
-						det['secondary_motion_conf'] = secondary_conf
-					
-				processed_detections.append(det)
-	
-	
-			# Prepare for tracking - include each detection's own scale so the tracker can
-			# gate/size noise relative to body size instead of absolute pixels
-			dets_for_tracker = [(d['centroid'][0], d['centroid'][1], bg.detection_scale(d))
-								 for d in processed_detections]
-			assignment = tracker.update(dets_for_tracker)
-	
-			# ~ frame = motion_image ## enable this line ot save the motion video instead of static 
-	
-			# Process tracked objects
-			for idx, det in enumerate(processed_detections):
-				tid = assignment.get(idx, None)
-				if tid is None or tid not in tracker.tracks:
-					continue
-					
-				x1, y1, x2, y2 = det['coords']
-				cx, cy = det['centroid']
-	
-				# Get all class info with default values
-				ps_class = det.get('primary_static_class', '')
-				ps_conf = det.get('primary_static_conf', 0)
-				pm_class = det.get('primary_motion_class', '')
-				pm_conf = det.get('primary_motion_conf', 0)
-				ss_class = det.get('secondary_static_class', '')
-				ss_conf = det.get('secondary_static_conf', 0)
-				sm_class = det.get('secondary_motion_class', '')
-				sm_conf = det.get('secondary_motion_conf', 0)
-				p_source = det.get('source', '')
-	
-	
-				# Create display label
-				label_parts = []
-				# ~ if ps_class: 
-				if p_source == 'static': 
-					label_parts.append(f"{ps_class.upper()}")
-					primary_cls = ps_class
-				else:
-					label_parts.append(f"{pm_class.upper()}")
-					primary_cls = pm_class
-				
-				primary_col = primary_colors[primary_classes.index(primary_cls)]
-				secondary_col = (255, 255, 255)
-				if oriented and det.get('head') is not None:
-					corners = bg.corners_from_head_tail_width(det['head'], det['tail'], det['width'])
-					if hierarchical_mode:
-						if sm_class != '' and sm_class != primary_cls:
-							secondary_cls = sm_class
-							secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
-						if ss_class != '' and ss_class != primary_cls:
-							secondary_cls = ss_class
-							secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
-
-						if primary_cls in ignore_secondary:
-							label = f"{tid} {primary_cls.upper()}"
-							bg.draw_oriented_box(frame, corners, det['head'], primary_col, thickness=line_thickness, label=label, label_color=primary_col)
-						else:
-							outer_th = line_thickness + 2
-							outer_corners = bg.inset_corners(corners, -outer_th)
-							cv2.polylines(frame, [np.array(outer_corners, dtype=np.int32)], True, primary_col, outer_th, cv2.LINE_AA)
-							# Secondary box is nudged outward and drawn a shade thicker than a bare
-							# line_thickness so it isn't visually swallowed by the thicker primary ring.
-							inner_th = line_thickness + 1
-							inner_corners = bg.inset_corners(corners, -1)
-							label = [(f"{tid} {primary_cls.upper()} ", primary_col), (secondary_cls, secondary_col)]
-							bg.draw_oriented_box(frame, inner_corners, det['head'], secondary_col, thickness=inner_th, label=label)
+						det['primary_static_class'] = primary_class
+						det['primary_static_conf'] = primary_conf
+						det['primary_motion_class'] = primary_class_combined
+						det['primary_motion_conf'] = primary_conf_combined
 					else:
-						label = f"{tid} {primary_cls}"
-						bg.draw_oriented_box(frame, corners, det['head'], primary_col, thickness=line_thickness, label=label, label_color=primary_col)
-				else:
+						det['primary_motion_class'] = primary_class
+						det['primary_motion_conf'] = primary_conf
+						det['primary_static_class'] = primary_class_combined
+						det['primary_static_conf'] = primary_conf_combined
 	
 					if hierarchical_mode:
+						x1, y1, x2, y2 = coords
 					
-						if sm_class != '' and sm_class != primary_cls:
-							secondary_cls = sm_class
-							secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
-						if ss_class != '' and ss_class != primary_cls:
-							secondary_cls = ss_class
-							secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
+						# Determine which secondary model to use based on source and configuration
+						sec_model = None
+						sec_classes = []
+						crop_img = None
+					
+						if source == 'static':
+							# Use static secondary model if configured
+							if len(secondary_static_classes) >= 2:
+								sec_model = secondary_static_models.get(primary_class, None)
+								sec_classes = secondary_static_classes
+								crop_img = frame
+							# Fallback to motion secondary model if static not available
+							elif len(secondary_motion_classes) >= 2:
+								sec_model = secondary_motion_models.get(primary_class, None)
+								sec_classes = secondary_motion_classes
+								crop_img = motion_image if primary_motion_classes[0] != '0' else frame
+						else:  # motion source
+							# Use motion secondary model if configured
+							if len(secondary_motion_classes) >= 2:
+								sec_model = secondary_motion_models.get(primary_class, None)
+								sec_classes = secondary_motion_classes
+								crop_img = motion_image
+							# Fallback to static secondary model if motion not available
+							elif len(secondary_static_classes) >= 2:
+								sec_model = secondary_static_models.get(primary_class, None)
+								sec_classes = secondary_static_classes
+								crop_img = frame
+					
+						# Get the cropped region
+						crop = None
+						if crop_img is not None:
+							if oriented and det.get('head') is not None:
+								corners = bg.corners_from_head_tail_width(det['head'], det['tail'], det['width'])
+								crop = bg.crop_black_masked(crop_img, corners)
+							else:
+								crop = crop_img[y1:y2, x1:x2]
+
+						secondary_class = primary_class
+						secondary_conf = 1.0
+					
+						# Run secondary classification if we have a model and valid crop
+						if sec_model and crop is not None and crop.size > 0:
+							sec_results = sec_model.predict(crop, verbose=False)
+							if sec_results[0].probs is not None:
+								secondary_class_idx = sec_results[0].probs.top1
+								secondary_conf = sec_results[0].probs.top1conf.item()
+								secondary_class = sec_model.names[secondary_class_idx]
+	
+						# Add secondary results to detection
+						if source == 'static':
+							det['secondary_static_class'] = secondary_class
+							det['secondary_static_conf'] = secondary_conf
+						else:  # motion source
+							det['secondary_motion_class'] = secondary_class
+							det['secondary_motion_conf'] = secondary_conf
+					
+					processed_detections.append(det)
+	
+	
+				# Prepare for tracking - include each detection's own scale so the tracker can
+				# gate/size noise relative to body size instead of absolute pixels
+				dets_for_tracker = [(d['centroid'][0], d['centroid'][1], bg.detection_scale(d))
+									 for d in processed_detections]
+				assignment = tracker.update(dets_for_tracker)
+	
+				# ~ frame = motion_image ## enable this line ot save the motion video instead of static 
+	
+				# Process tracked objects
+				for idx, det in enumerate(processed_detections):
+					tid = assignment.get(idx, None)
+					if tid is None or tid not in tracker.tracks:
+						continue
+					
+					x1, y1, x2, y2 = det['coords']
+					cx, cy = det['centroid']
+	
+					# Get all class info with default values
+					ps_class = det.get('primary_static_class', '')
+					ps_conf = det.get('primary_static_conf', 0)
+					pm_class = det.get('primary_motion_class', '')
+					pm_conf = det.get('primary_motion_conf', 0)
+					ss_class = det.get('secondary_static_class', '')
+					ss_conf = det.get('secondary_static_conf', 0)
+					sm_class = det.get('secondary_motion_class', '')
+					sm_conf = det.get('secondary_motion_conf', 0)
+					p_source = det.get('source', '')
+	
+	
+					# Create display label
+					label_parts = []
+					# ~ if ps_class: 
+					if p_source == 'static': 
+						label_parts.append(f"{ps_class.upper()}")
+						primary_cls = ps_class
+					else:
+						label_parts.append(f"{pm_class.upper()}")
+						primary_cls = pm_class
+				
+					primary_col = primary_colors[primary_classes.index(primary_cls)]
+					secondary_col = (255, 255, 255)
+					if oriented and det.get('head') is not None:
+						corners = bg.corners_from_head_tail_width(det['head'], det['tail'], det['width'])
+						if hierarchical_mode:
+							if sm_class != '' and sm_class != primary_cls:
+								secondary_cls = sm_class
+								secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
+							if ss_class != '' and ss_class != primary_cls:
+								secondary_cls = ss_class
+								secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
+
+							if primary_cls in ignore_secondary:
+								label = f"{tid} {primary_cls.upper()}"
+								bg.draw_oriented_box(frame, corners, det['head'], primary_col, thickness=line_thickness, label=label, label_color=primary_col)
+							else:
+								outer_th = line_thickness + 2
+								outer_corners = bg.inset_corners(corners, -outer_th)
+								cv2.polylines(frame, [np.array(outer_corners, dtype=np.int32)], True, primary_col, outer_th, cv2.LINE_AA)
+								# Secondary box is nudged outward and drawn a shade thicker than a bare
+								# line_thickness so it isn't visually swallowed by the thicker primary ring.
+								inner_th = line_thickness + 1
+								inner_corners = bg.inset_corners(corners, -1)
+								label = [(f"{tid} {primary_cls.upper()} ", primary_col), (secondary_cls, secondary_col)]
+								bg.draw_oriented_box(frame, inner_corners, det['head'], secondary_col, thickness=inner_th, label=label)
+						else:
+							label = f"{tid} {primary_cls}"
+							bg.draw_oriented_box(frame, corners, det['head'], primary_col, thickness=line_thickness, label=label, label_color=primary_col)
+					else:
+	
+						if hierarchical_mode:
+					
+							if sm_class != '' and sm_class != primary_cls:
+								secondary_cls = sm_class
+								secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
+							if ss_class != '' and ss_class != primary_cls:
+								secondary_cls = ss_class
+								secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
 					
 	
-						if primary_cls in ignore_secondary:
-							label = f"{tid} {primary_cls.upper()}"
+							if primary_cls in ignore_secondary:
+								label = f"{tid} {primary_cls.upper()}"
+								label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_size, line_thickness)
+								label_w, label_h = label_size
+								cv2.rectangle(frame, (x1-line_thickness, y1 - label_h - line_thickness*4), (x1 + label_w + line_thickness*2, y1), (0, 0, 0), -1)
+								cv2.rectangle(frame, (x1, y1), (x2, y2), primary_col, line_thickness)
+								cv2.putText(frame, label, (x1, y1 - line_thickness*2), cv2.FONT_HERSHEY_SIMPLEX, 
+											font_size, primary_col, line_thickness, cv2.LINE_AA)
+							else:
+								# Draw outer static box (slightly larger)
+								outer_thickness = line_thickness + 2
+								cv2.rectangle(frame, (x1-outer_thickness, y1-outer_thickness),
+											 (x2+outer_thickness, y2+outer_thickness),
+											primary_col, outer_thickness)
+								# Secondary box is nudged outward and drawn a shade thicker than a bare
+								# line_thickness so it isn't visually swallowed by the thicker primary ring.
+								inner_thickness = line_thickness + 1
+								cv2.rectangle(frame, (x1-1, y1-1), (x2+1, y2+1), secondary_col, inner_thickness)
+								bg.draw_label_with_background(frame, [(f"{tid} {primary_cls.upper()} ", primary_col), (secondary_cls, secondary_col)],
+															   x1, y1, font_size, line_thickness)
+						else:
+							label = f"{tid} {primary_cls}"
 							label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_size, line_thickness)
 							label_w, label_h = label_size
 							cv2.rectangle(frame, (x1-line_thickness, y1 - label_h - line_thickness*4), (x1 + label_w + line_thickness*2, y1), (0, 0, 0), -1)
 							cv2.rectangle(frame, (x1, y1), (x2, y2), primary_col, line_thickness)
-							cv2.putText(frame, label, (x1, y1 - line_thickness*2), cv2.FONT_HERSHEY_SIMPLEX, 
+							cv2.putText(frame, label, (x1, y1 - line_thickness*3), cv2.FONT_HERSHEY_SIMPLEX, 
 										font_size, primary_col, line_thickness, cv2.LINE_AA)
-						else:
-							# Draw outer static box (slightly larger)
-							outer_thickness = line_thickness + 2
-							cv2.rectangle(frame, (x1-outer_thickness, y1-outer_thickness),
-										 (x2+outer_thickness, y2+outer_thickness),
-										primary_col, outer_thickness)
-							# Secondary box is nudged outward and drawn a shade thicker than a bare
-							# line_thickness so it isn't visually swallowed by the thicker primary ring.
-							inner_thickness = line_thickness + 1
-							cv2.rectangle(frame, (x1-1, y1-1), (x2+1, y2+1), secondary_col, inner_thickness)
-							bg.draw_label_with_background(frame, [(f"{tid} {primary_cls.upper()} ", primary_col), (secondary_cls, secondary_col)],
-														   x1, y1, font_size, line_thickness)
-					else:
-						label = f"{tid} {primary_cls}"
-						label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_size, line_thickness)
-						label_w, label_h = label_size
-						cv2.rectangle(frame, (x1-line_thickness, y1 - label_h - line_thickness*4), (x1 + label_w + line_thickness*2, y1), (0, 0, 0), -1)
-						cv2.rectangle(frame, (x1, y1), (x2, y2), primary_col, line_thickness)
-						cv2.putText(frame, label, (x1, y1 - line_thickness*3), cv2.FONT_HERSHEY_SIMPLEX, 
-									font_size, primary_col, line_thickness, cv2.LINE_AA)
 	
 	
 	
 		
-				# Draw motion vector (if tracking available)
-				if tid in tracker.tracks:
-					state_post = tracker.tracks[tid]['kf'].statePost
-					x, y = state_post[0, 0], state_post[1, 0]
-					vx, vy = state_post[2, 0], state_post[3, 0]
-					next_x = x + vx
-					next_y = y + vy
+					# Draw motion vector (if tracking available)
+					if tid in tracker.tracks:
+						state_post = tracker.tracks[tid]['kf'].statePost
+						x, y = state_post[0, 0], state_post[1, 0]
+						vx, vy = state_post[2, 0], state_post[3, 0]
+						next_x = x + vx
+						next_y = y + vy
 					
-					light_color = tuple(int(0.8 * ch + 0.2 * 255) for ch in primary_col)
-					cv2.line(frame, (int(x), int(y)), (int(next_x), int(next_y)), primary_col, line_thickness)
-					cv2.circle(frame, (int(next_x), int(next_y)), 3, light_color, -line_thickness)
-					cv2.circle(frame, (int(cx), int(cy)), 3, primary_col, -line_thickness)
+						light_color = tuple(int(0.8 * ch + 0.2 * 255) for ch in primary_col)
+						cv2.line(frame, (int(x), int(y)), (int(next_x), int(next_y)), primary_col, line_thickness)
+						cv2.circle(frame, (int(next_x), int(next_y)), 3, light_color, -line_thickness)
+						cv2.circle(frame, (int(cx), int(cy)), 3, primary_col, -line_thickness)
 				
-				# Write to CSV
-				csv_row = [
-					frame_idx, tid, cx, cy,
-					ps_class, f"{ps_conf:.3f}",
-					pm_class, f"{pm_conf:.3f}",
-					ss_class, f"{ss_conf:.3f}",
-					sm_class, f"{sm_conf:.3f}"
-				]
-				if oriented:
-					if det.get('head') is not None:
-						angle_deg, length = bg.angle_length_from_head_tail(det['head'], det['tail'])
-						csv_row += [f"{angle_deg:.2f}", f"{det['width']:.2f}", f"{length:.2f}"]
-					else:
-						csv_row += ['', '', '']
-				csv_writer.writerow(csv_row)
+					# Write to CSV
+					csv_row = [
+						frame_idx, tid, cx, cy,
+						ps_class, f"{ps_conf:.3f}",
+						pm_class, f"{pm_conf:.3f}",
+						ss_class, f"{ss_conf:.3f}",
+						sm_class, f"{sm_conf:.3f}"
+					]
+					if oriented:
+						if det.get('head') is not None:
+							angle_deg, length = bg.angle_length_from_head_tail(det['head'], det['tail'])
+							csv_row += [f"{angle_deg:.2f}", f"{det['width']:.2f}", f"{length:.2f}"]
+						else:
+							csv_row += ['', '', '']
+					csv_writer.writerow(csv_row)
 
 
-			# ~ # print frame number
-			text_color = (255, 255, 255)  # white text
-			label = str(current_frame)
-			label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_size, line_thickness)
-			label_w, label_h = label_size
-			cv2.rectangle(frame, (0, 0), 
-						 (label_w + line_thickness*4, label_h + line_thickness*4), (0, 0, 0), -1)
-			cv2.putText(frame, label, (line_thickness*2, label_h + line_thickness*2), 
-					   cv2.FONT_HERSHEY_SIMPLEX, font_size, text_color, line_thickness)
+				# ~ # print frame number
+				text_color = (255, 255, 255)  # white text
+				label = str(current_frame)
+				label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_size, line_thickness)
+				label_w, label_h = label_size
+				cv2.rectangle(frame, (0, 0), 
+							 (label_w + line_thickness*4, label_h + line_thickness*4), (0, 0, 0), -1)
+				cv2.putText(frame, label, (line_thickness*2, label_h + line_thickness*2), 
+						   cv2.FONT_HERSHEY_SIMPLEX, font_size, text_color, line_thickness)
 						   
-			writer.write(frame)
+				writer.write(frame)
 			
-			if print_tick > progress_update:
-				elapsed = time.time() - start_time
-				current_fps = current_frame / elapsed if elapsed > 0 else 0
-				pc_done = 100 * (frame_skip+1) * current_frame / total_frames
-				print(f"Progress: {pc_done:.2f}% | {current_fps:.1f} FPS", end='\r', flush=True)
-				print_tick = 0
-			current_frame += 1
-			print_tick += 1
+				if print_tick > progress_update:
+					elapsed = time.time() - start_time
+					current_fps = current_frame / elapsed if elapsed > 0 else 0
+					pc_done = 100 * (frame_skip+1) * current_frame / total_frames
+					print(f"Progress: {pc_done:.2f}% | {current_fps:.1f} FPS", end='\r', flush=True)
+					print_tick = 0
+				current_frame += 1
+				print_tick += 1
 
-		frame_count += 1
+			frame_count += 1
 		
-		if frame_count > frame_skip:
-			frame_count = 0
+			if frame_count > frame_skip:
+				frame_count = 0
 
-	cap.release()
-	writer.release()
-	csv_file.close()
-	print(f"Done processing {base} | {current_fps:.1f} FPS")
+		cap.release()
+		writer.release()
+		csv_file.close()
+		print(f"Done processing {base} | {current_fps:.1f} FPS")
 
-if __name__ == '__main__':
+
 	for vid in glob.glob(os.path.join(input_folder, "*.*")):
 			process_video(vid)
 
-		# Auto-launch activity budget after all videos are processed
-		try:
-			from BehaveAI_activity_budget import run_activity_budget
-			print("\nLaunching activity budget analysis...")
-			run_activity_budget(config_path)
-		except Exception as e:
-			print(f"Activity budget analysis failed: {e}")
+	# Auto-launch activity budget after all videos are processed
+	try:
+		from BehaveAI_activity_budget import run_activity_budget
+		print("\nLaunching activity budget analysis...")
+		run_activity_budget(config_path)
+	except Exception as e:
+		print(f"Activity budget analysis failed: {e}")
