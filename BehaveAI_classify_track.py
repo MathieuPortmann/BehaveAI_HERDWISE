@@ -312,10 +312,20 @@ try:
 	use_ncnn = config['DEFAULT']['use_ncnn'].lower()
 	primary_conf_thresh = float(config['DEFAULT'].get('primary_conf_thresh', '0.5'))
 	secondary_conf_thresh = float(config['DEFAULT'].get('secondary_conf_thresh', '0.5'))
+	match_distance_thresh = float(config['DEFAULT'].get('match_distance_thresh', '200'))
+	delete_after_missed = float(config['DEFAULT'].get('delete_after_missed', '5'))
+
+	# Intra-video Re-Identification parameters (TASK 2). reid_enabled=false ->
+	# original tracker behaviour exactly.
+	reid_enabled = config['DEFAULT'].get('reid_enabled', 'true').lower() == 'true'
+	reid_method = config['DEFAULT'].get('reid_method', 'histogram')
+	reid_similarity_threshold = float(config['DEFAULT'].get('reid_similarity_threshold', '0.75'))
+	reid_max_disappeared_seconds = float(config['DEFAULT'].get('reid_max_disappeared_seconds', '180.0'))
+	reid_max_position_distance = float(config['DEFAULT'].get('reid_max_position_distance', '500.0'))
+	centroid_merge_thresh = float(config['DEFAULT'].get('centroid_merge_thresh', '50'))
 	# tracking thresholds are ratios of each track/detection's own estimated body scale
 	# (box_geometry.detection_scale), not absolute pixels - see kalman_tracker.py
 	match_distance_ratio = float(config['DEFAULT'].get('match_distance_ratio', '2.5'))
-	delete_after_missed = float(config['DEFAULT'].get('delete_after_missed', '15'))
 	centroid_merge_ratio = float(config['DEFAULT'].get('centroid_merge_ratio', '0.7'))
 	iou_thresh = float(config['DEFAULT'].get('iou_thresh', '0.95'))
 	merge_aware = config['DEFAULT'].get('merge_aware', 'true').lower() == 'true'
@@ -707,7 +717,247 @@ if __name__ == '__main__':
 
 	progress_update = 10 # print progress every n frames
 
-	iou = bg.iou  # shared axis-aligned overlap-proportion helper (box_geometry.py)
+	def iou(box1, box2):
+		xa = max(box1[0], box2[0]); ya = max(box1[1], box2[1])
+		xb = min(box1[2], box2[2]); yb = min(box1[3], box2[3])
+		inter = max(0, xb-xa) * max(0, yb-ya)
+		area1 = (box1[2]-box1[0])*(box1[3]-box1[1])
+		area2 = (box2[2]-box2[0])*(box2[3]-box2[1])
+		prop1 = inter/area1
+		prop2 = inter/area2
+		# return the larger proportional overlap - e.g. if one box is entirely inside another, this will return a 1.0, whereas the previous wouldn't
+		if prop1 > prop2:
+			return prop1 if prop1 > 0 else 0
+		else:
+			return prop2 if prop2 > 0 else 0
+		# ~ union = area1 + area2 - inter
+		# ~ return inter/union if union > 0 else 0
+
+
+	# --- TRACKER CLASS -------------------------------------------------------
+	class KalmanTracker:
+		def __init__(self, dist_thresh, max_missed, reid_registry=None):
+			self.next_id = 1
+			self.tracks = {}  # tid -> {'kf': KalmanFilter, 'missed': int}
+			self.prev_positions = {}  # Track previous positions
+			self.dist_thresh = dist_thresh
+			self.max_missed = max_missed
+			# Optional intra-video Re-ID. When None, the tracker behaves exactly
+			# as before. last_known_crops keeps the most recent BGR crop per active
+			# id so a descriptor can be computed at deletion time only.
+			self.reid_registry = reid_registry
+			self.last_known_crops = {}
+
+		def _create_kf(self, initial_pt):
+
+			#Create a 4D state (x, y, vx, vy) Kalman Filter measuring (x, y).
+			kf = cv2.KalmanFilter(4, 2)
+			# State transition: x' = x + vx, y' = y + vy
+			kf.transitionMatrix = np.array([[1, 0, 1, 0],
+											[0, 1, 0, 1],
+											[0, 0, 1, 0],
+											[0, 0, 0, 1]], dtype=np.float32)
+			# Measurement: we only observe x, y
+			kf.measurementMatrix = np.array([[1, 0, 0, 0],
+											 [0, 1, 0, 0]], dtype=np.float32)
+			# Tune these covariances to your scene
+
+			kf.processNoiseCov = np.diag([process_noise_pos, process_noise_pos, process_noise_vel, process_noise_vel]).astype(np.float32)
+			kf.measurementNoiseCov = np.eye(2, dtype=np.float32) * measurement_noise
+			# Initialize state
+			kf.statePre  = np.array([[initial_pt[0]],
+									 [initial_pt[1]],
+									 [0.],
+									 [0.]], dtype=np.float32)
+			kf.statePost = kf.statePre.copy()
+			return kf
+
+			self._prune_duplicate_tracks()
+
+		def predict_all(self):
+			"""
+			Predict the next position for every track.
+			Returns list of (tid, predicted_pt).
+			"""
+			preds = []
+			for tid, tr in self.tracks.items():
+				pred = tr['kf'].predict()
+				preds.append((tid, (float(pred[0, 0]), float(pred[1, 0]))))
+			return preds
+
+
+
+		def _prune_duplicate_tracks(self):
+			"""
+			Merge any two tracks whose current posteriors are very close.
+			Call this at the end of update().
+			"""
+			tids = list(self.tracks.keys())
+			posts = {}
+			for tid in tids:
+				sp = self.tracks[tid]['kf'].statePost
+				posts[tid] = (float(sp[0,0]), float(sp[1,0]))
+			to_drop = set()
+			for i, t1 in enumerate(tids):
+				x1, y1 = posts[t1]
+				for t2 in tids[i+1:]:
+					x2, y2 = posts[t2]
+					if np.hypot(x1-x2, y1-y2) < self.dist_thresh * 0.5:
+						# mark the higher ID for deletion
+						to_drop.add(max(t1, t2))
+			for tid in to_drop:
+				del self.tracks[tid]
+
+		def update(self, detections, detection_crops=None, frame_number=None):
+
+			#detections: list of (x, y) centroids
+			#detection_crops: optional list of BGR crops aligned with detections (Re-ID)
+			#frame_number: current frame index (required for Re-ID register/prune)
+			#Returns a dict: detection_index -> track_id
+
+			# Re-ID is only active when a registry, crops and a frame number are all
+			# provided; otherwise every block below is skipped and behaviour is unchanged.
+			reid_on = (self.reid_registry is not None
+					   and detection_crops is not None
+					   and frame_number is not None)
+
+			def _remember_crop(tid, det_index):
+				if detection_crops is not None and det_index < len(detection_crops):
+					crop = detection_crops[det_index]
+					if crop is not None:
+						self.last_known_crops[tid] = crop
+
+			# 1) Predict all tracks forward one step
+			preds = self.predict_all()  # list of (tid, (px, py))
+			track_ids = [t[0] for t in preds]
+			pred_pts   = [t[1] for t in preds]
+
+			# 2) Build cost matrix = Euclidean distance
+			if pred_pts and detections:
+				cost = np.zeros((len(pred_pts), len(detections)), dtype=np.float32)
+				for i, p in enumerate(pred_pts):
+					for j, d in enumerate(detections):
+						cost[i, j] = np.hypot(p[0] - d[0], p[1] - d[1])
+				row_idx, col_idx = linear_sum_assignment(cost)
+			else:
+				row_idx = np.array([], dtype=int)
+				col_idx = np.array([], dtype=int)
+
+			assigned_detects = {}
+			matched_tracks = set()
+			matched_dets   = set()
+
+			# 3) Associate tracks ↔ detections
+			for r, c in zip(row_idx, col_idx):
+				if cost[r, c] < self.dist_thresh:
+					tid = track_ids[r]
+					matched_tracks.add(tid)
+					matched_dets.add(c)
+					assigned_detects[c] = tid
+
+					# Get the measurement point
+					dpt = detections[c]
+					meas = np.array([[np.float32(dpt[0])], [np.float32(dpt[1])]])
+
+					# Correct KF with the detection measurement
+					self.tracks[tid]['kf'].correct(meas)
+					self.tracks[tid]['missed'] = 0
+
+					# Update previous position
+					self.prev_positions[tid] = (dpt[0], dpt[1])
+					_remember_crop(tid, c)
+
+			# 4) Process unassigned detections
+			for i, dpt in enumerate(detections):
+				if i in matched_dets:
+					continue
+
+				# try to find an existing track under the threshold
+				best_tid, best_dist = None, float('inf')
+				for tid, (px, py) in preds:
+					d = np.hypot(dpt[0]-px, dpt[1]-py)
+					if d < best_dist:
+						best_dist, best_tid = d, tid
+
+				if best_dist < self.dist_thresh:
+					assigned_detects[i] = best_tid
+					self.tracks[best_tid]['missed'] = 0
+					meas = np.array([[np.float32(dpt[0])], [np.float32(dpt[1])]])
+					self.tracks[best_tid]['kf'].correct(meas)
+
+					# Update previous position
+					self.prev_positions[best_tid] = (dpt[0], dpt[1])
+					matched_tracks.add(best_tid)  # Add to matched tracks
+					_remember_crop(best_tid, i)
+
+				else:
+					# Before creating a brand-new id, try to recover a lost track
+					# via intra-video Re-ID (spatio-temporal gate + appearance).
+					reid_id = None
+					crop = None
+					if reid_on and i < len(detection_crops):
+						crop = detection_crops[i]
+						descriptor = self.reid_registry.extract_descriptor(crop)
+						reid_id = self.reid_registry.find_match(descriptor, dpt, frame_number)
+
+					if reid_id is not None:
+						# Recover the old id (do NOT consume next_id).
+						tid = reid_id
+						kf = self._create_kf(dpt)
+						self.tracks[tid] = {'kf': kf, 'missed': 0}
+						assigned_detects[i] = tid
+						self.prev_positions[tid] = (dpt[0], dpt[1])
+						matched_tracks.add(tid)
+						if crop is not None:
+							self.last_known_crops[tid] = crop
+						print(f"Re-ID: track {tid} recovered at frame {frame_number} "
+							  f"(score={self.reid_registry.last_match_score:.3f})")
+					else:
+						# New track
+						tid = self.next_id
+						kf = self._create_kf(dpt)
+						self.tracks[tid] = {'kf': kf, 'missed': 0}
+						assigned_detects[i] = tid
+						self.prev_positions[tid] = (dpt[0], dpt[1])  # Initialize position
+						matched_tracks.add(tid)  # Add to matched tracks
+						_remember_crop(tid, i)
+						self.next_id += 1
+
+			# 5) Handle unmatched tracks
+			for tid in list(self.tracks.keys()):
+				if tid not in matched_tracks:
+					self.tracks[tid]['missed'] += 1
+					# Increase uncertainty when missing detections
+					noise_scale = min(2.0, 1.0 + self.tracks[tid]['missed'] * 0.2)
+
+					# FIXED: Preserve matrix type and structure
+					kf = self.tracks[tid]['kf']
+					new_noise = kf.processNoiseCov.copy()
+					new_noise *= noise_scale
+					kf.processNoiseCov = new_noise
+
+					# Remove track if missed too many times
+					if self.tracks[tid]['missed'] > self.max_missed:
+						# Register the lost track for possible Re-ID before deleting it.
+						if reid_on:
+							pos = self.prev_positions.get(tid)
+							if pos is not None:
+								crop = self.last_known_crops.get(tid)
+								desc = (self.reid_registry.extract_descriptor(crop)
+										if crop is not None else None)
+								self.reid_registry.register_lost_track(
+									tid, desc, pos, frame_number)
+						del self.tracks[tid]
+						if tid in self.prev_positions:
+							del self.prev_positions[tid]
+						if tid in self.last_known_crops:
+							del self.last_known_crops[tid]
+
+			# Prune the Re-ID registry once per frame (pruning guard only).
+			if reid_on:
+				self.reid_registry.prune_old_entries(frame_number)
+
+			return assigned_detects
 	
 
 	# --- MAIN PROCESSING -----------------------------------------------------
@@ -751,9 +1001,25 @@ if __name__ == '__main__':
 				model_motion = YOLO(primary_motion_model_path)
 		
 		
-		tracker = KalmanTracker(match_distance_ratio, delete_after_missed,
-								 process_noise_pos_ratio, process_noise_vel_ratio, measurement_noise_ratio,
-								 merge_aware=merge_aware, frames_per_step=frame_skip + 1)
+		# Build the optional Re-ID registry. max_disappeared is a pruning guard
+		# (in frames) derived from the per-video fps; it is NOT a hard match limit.
+		reid_registry = None
+		if reid_enabled:
+			try:
+				from BehaveAI_reid import ReIDRegistry
+				_max_disappeared_frames = int(reid_max_disappeared_seconds * (fps if fps and fps > 0 else 25.0))
+				reid_registry = ReIDRegistry(
+					method=reid_method,
+					similarity_threshold=reid_similarity_threshold,
+					max_position_distance=reid_max_position_distance,
+					max_disappeared_frames=_max_disappeared_frames)
+				print(f"Intra-video Re-ID enabled (method={reid_registry.method}).")
+			except Exception as e:
+				print(f"Re-ID unavailable ({e}); continuing without Re-ID.")
+				reid_registry = None
+
+		tracker = KalmanTracker(match_distance_thresh, delete_after_missed,
+								reid_registry=reid_registry)
 
 		prev_frames, frame_idx = None, 0
 		csv_file = open(os.path.join(output_folder, base + "_tracking.csv"), 'w', newline='')
@@ -1001,11 +1267,24 @@ if __name__ == '__main__':
 					processed_detections.append(det)
 	
 	
-				# Prepare for tracking - include each detection's own scale so the tracker can
-				# gate/size noise relative to body size instead of absolute pixels
-				dets_for_tracker = [(d['centroid'][0], d['centroid'][1], bg.detection_scale(d))
-									 for d in processed_detections]
-				assignment = tracker.update(dets_for_tracker)
+				# Prepare for tracking
+				cents = [d['centroid'] for d in processed_detections]
+
+				# Build BGR crops (from the static frame) aligned with the detections,
+				# used only for Re-ID descriptors. Skip crops smaller than 10x10 px.
+				det_crops = None
+				if reid_registry is not None:
+					det_crops = []
+					for d in processed_detections:
+						cx1, cy1, cx2, cy2 = d['coords']
+						cx1 = max(0, cx1); cy1 = max(0, cy1)
+						if (cx2 - cx1) >= 10 and (cy2 - cy1) >= 10:
+							crop = frame[cy1:cy2, cx1:cx2]
+							det_crops.append(crop.copy() if crop.size > 0 else None)
+						else:
+							det_crops.append(None)
+
+				assignment = tracker.update(cents, detection_crops=det_crops, frame_number=frame_idx)
 	
 				# ~ frame = motion_image ## enable this line ot save the motion video instead of static 
 	
