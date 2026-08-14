@@ -172,10 +172,29 @@ def sahi_detect(sahi_model, image, class_names, source,
 			'primary_class': class_names[int(op.category.id)],
 			'primary_conf': float(op.score.value),
 			'source': source,
-			'primary_class_combined': '',
-			'primary_conf_combined': 0.0,
 		})
 	return dets
+
+
+def record_stream_verdict(md, det):
+	"""Keep the best verdict of EACH stream on a merged detection.
+
+	primary_static_* / primary_motion_* are read downstream (activity budget,
+	complex features, and the frame miner) as "what the static / motion detector
+	said about this animal", so they have to be filled by source. The merge below
+	is winner-takes-all: it overwrites primary_class and only remembers the single
+	detection it displaced, whatever that one's source was. Two same-source
+	detections merging -- the common case under dominant_source='confidence' --
+	would therefore file a static verdict under primary_motion_class, and every
+	reader downstream would trust it.
+	"""
+	if det['source'] == 'static':
+		key_cls, key_conf = 'static_class', 'static_conf'
+	else:
+		key_cls, key_conf = 'motion_class', 'motion_conf'
+	if det['primary_conf'] > md.get(key_conf, 0.0):
+		md[key_cls] = det['primary_class']
+		md[key_conf] = det['primary_conf']
 # --------------------------------------------------------------------
 
 
@@ -1482,6 +1501,9 @@ if __name__ == '__main__':
 		# only read the first 12 columns (e.g. activity budget) are unaffected.
 		# species_class/age_class (model 0/0.5) are appended after x1,y1,x2,y2 -
 		# same additive convention, existing readers of the first 16 columns unaffected.
+		# `source` (last column, same convention) names the stream whose detection
+		# won the box, which the per-stream class columns no longer imply now that
+		# they are filled by source: it says which image the crop classifiers ran on.
 		csv_header = [
 			"frame", "id", "x", "y",
 			"primary_static_class", "primary_static_conf",
@@ -1489,7 +1511,8 @@ if __name__ == '__main__':
 			"secondary_static_class", "secondary_static_conf",
 			"secondary_motion_class", "secondary_motion_conf",
 			"x1", "y1", "x2", "y2",
-			"species_class", "species_conf", "age_class", "age_conf"
+			"species_class", "species_conf", "age_class", "age_conf",
+			"source"
 		]
 		if oriented:
 			csv_header += ["angle_deg", "width", "length"]
@@ -1658,10 +1681,90 @@ if __name__ == '__main__':
 						  f"{len(all_detections) - len(_usable)} zero-area detection(s)")
 				all_detections = _usable
 
-				# Merge detections from the static/motion streams into one per physical object,
-				# respecting dominant_source - shared with BehaveAI_live.py and the annotation
-				# tool's auto-annotate so the rule behaves identically everywhere (box_geometry.py)
-				merged_detections = bg.merge_source_detections(all_detections, centroid_merge_ratio, iou_thresh, dominant_source)
+				# Merge detections based on proximity
+				merged_detections = []
+				for det in all_detections:
+					x1, y1, x2, y2 = det['coords']
+					cx, cy = (x1+x2)//2, (y1+y2)//2
+
+					# Find matching existing detection
+					matched = False
+					for md in merged_detections:
+						md_cx, md_cy = md['centroid']
+						dist = np.hypot(cx - md_cx, cy - md_cy)
+
+						# Calculate IOU
+						md_x1, md_y1, md_x2, md_y2 = md['coords']
+						overlap = iou((x1, y1, x2, y2), (md_x1, md_y1, md_x2, md_y2))
+						ms_source = md['source']
+
+						if dist < centroid_merge_thresh or overlap > iou_thresh:
+							# Record what each stream said BEFORE the winner-takes-all
+							# arbitration below overwrites primary_class.
+							record_stream_verdict(md, det)
+
+							# Merge classes - keep highest confidence detection for each source
+							if det['source'] == ms_source or dominant_source == 'confidence': # mathcing sources so select best, or confidence strategy used
+								if det['source'] == 'static':
+									# Keep highest confidence static detection
+									if 'primary_conf' not in md or det['primary_conf'] > md['primary_conf']:
+										md['primary_class'] = det['primary_class']
+										md['primary_conf'] = det['primary_conf']
+										md['coords'] = det['coords']  # Update to higher conf box
+										md['centroid'] = (cx, cy)
+										md['source'] = det['source']
+								else:  # motion source
+									# Keep highest confidence motion detection
+									if 'primary_conf' not in md or det['primary_conf'] > md['primary_conf']:
+										md['primary_class'] = det['primary_class']
+										md['primary_conf'] = det['primary_conf']
+										md['coords'] = det['coords']  # Update to higher conf box
+										md['centroid'] = (cx, cy)
+										md['source'] = det['source']
+							elif det['source'] == 'static' and dominant_source == 'static':
+									# Keep static detection
+									md['primary_class'] = det['primary_class']
+									md['primary_conf'] = det['primary_conf']
+									md['coords'] = det['coords']  # Update to higher conf box
+									md['centroid'] = (cx, cy)
+									md['source'] = det['source']
+							elif det['source'] == 'motion' and dominant_source == 'motion':
+									# Keep motion detection
+									md['primary_class'] = det['primary_class']
+									md['primary_conf'] = det['primary_conf']
+									md['coords'] = det['coords']  # Update to higher conf box
+									md['centroid'] = (cx, cy)
+									md['source'] = det['source']
+
+
+							matched = True
+							break
+
+					if not matched:
+						# Add as new detection
+						new_det = {
+							'coords': det['coords'],
+							'centroid': (cx, cy),
+							'source': det['source'],
+							'static_class': '',
+							'static_conf': 0.0,
+							'motion_class': '',
+							'motion_conf': 0.0,
+						}
+						record_stream_verdict(new_det, det)
+						if det['source'] == 'static':
+							new_det['primary_class'] = det['primary_class']
+							new_det['primary_conf'] = det['primary_conf']
+							# ~ if 'secondary_static_class' in det:
+								# ~ new_det['secondary_static_class'] = det['secondary_static_class']
+								# ~ new_det['secondary_static_conf'] = det['secondary_static_conf']
+						else:  # motion source
+							new_det['primary_class'] = det['primary_class']
+							new_det['primary_conf'] = det['primary_conf']
+							# ~ if 'secondary_motion_class' in det:
+								# ~ new_det['secondary_motion_class'] = det['secondary_motion_class']
+								# ~ new_det['secondary_motion_conf'] = det['secondary_motion_conf']
+						merged_detections.append(new_det)
 	
 	
 	
@@ -1670,22 +1773,16 @@ if __name__ == '__main__':
 				for det in merged_detections:
 					coords = det['coords']
 					primary_class = det['primary_class']
-					primary_conf = det['primary_conf']
 					source = det['source']
-					primary_class_combined = det['primary_class_combined']
-					primary_conf_combined = det['primary_conf_combined']
 	
-				
-					if source == 'static':
-						det['primary_static_class'] = primary_class
-						det['primary_static_conf'] = primary_conf
-						det['primary_motion_class'] = primary_class_combined
-						det['primary_motion_conf'] = primary_conf_combined
-					else:
-						det['primary_motion_class'] = primary_class
-						det['primary_motion_conf'] = primary_conf
-						det['primary_static_class'] = primary_class_combined
-						det['primary_static_conf'] = primary_conf_combined
+					# One column pair per stream, filled by source (see
+					# record_stream_verdict). An empty class means that detector did
+					# not see this animal at all -- which is the signal the frame
+					# miner reads to find what one stream misses.
+					det['primary_static_class'] = det['static_class']
+					det['primary_static_conf'] = det['static_conf']
+					det['primary_motion_class'] = det['motion_class']
+					det['primary_motion_conf'] = det['motion_conf']
 	
 					# Species (model 0) / age (model 0.5): run on the same crop the
 					# secondary classifiers use below, unconditionally (mandatory per
@@ -1920,7 +2017,8 @@ if __name__ == '__main__':
 						ss_class, f"{ss_conf:.3f}",
 						sm_class, f"{sm_conf:.3f}",
 						x1, y1, x2, y2,
-						sp_class, f"{sp_conf:.3f}", ag_class, f"{ag_conf:.3f}"
+						sp_class, f"{sp_conf:.3f}", ag_class, f"{ag_conf:.3f}",
+						p_source
 					]
 					if oriented:
 						if det.get('head') is not None:
