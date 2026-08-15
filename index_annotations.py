@@ -32,6 +32,7 @@ class AnnotationIndex:
 		age_classes=None,
 		species_cropped_base_dir=None,
 		age_cropped_base_dir=None,
+		union_labels=False,
 	):
 		# directories
 		self.static_train_images_dir = static_train_images_dir
@@ -59,6 +60,11 @@ class AnnotationIndex:
 		self.hierarchical_mode = bool(hierarchical_mode)
 		self.ignore_secondary = set(ignore_secondary or [])
 		self.oriented = bool(oriented)
+		# primary_train_both_streams: both label trees hold every box under the same
+		# global index space. Reading them the legacy way would both shift the motion
+		# indices by len(primary_static_classes) and load every box twice, so in this
+		# mode one tree is the source of truth and the other is skipped.
+		self.union_labels = bool(union_labels)
 
 
 
@@ -151,8 +157,12 @@ class AnnotationIndex:
 			except Exception:
 				pass
 
-		# motion labels
+		# motion labels. Under union labels the motion file is a copy of the static
+		# one, so it is only read when the static file is missing (a frame whose
+		# static image was never written), and its indices are already global.
 		motion_lbl = item.get('motion_lbl')
+		if self.union_labels and boxes:
+			motion_lbl = None
 		if motion_lbl and os.path.exists(motion_lbl):
 			try:
 				with open(motion_lbl, 'r') as f:
@@ -161,7 +171,8 @@ class AnnotationIndex:
 						if parsed is None or original_frame is None:
 							continue
 						h, w = original_frame.shape[:2]
-						parsed['cls'] += len(self.primary_static_classes)
+						if not self.union_labels:
+							parsed["cls"] += len(self.primary_static_classes)
 						boxes.append(self._build_loaded_box(parsed, w, h))
 			except Exception:
 				pass
