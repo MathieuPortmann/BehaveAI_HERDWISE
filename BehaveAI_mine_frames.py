@@ -656,17 +656,35 @@ def select(candidates, quotas, budget, min_spacing, max_per_video, excluded):
 	return out
 
 
-def interleave(selected):
-	"""Round-robin the strata so any prefix of the file stays balanced."""
+def interleave(selected, rng=None):
+	"""Round-robin the strata so any prefix of the file stays balanced.
+
+	`rng` shuffles the order *within* each round. Without it the file walks the
+	strata in a fixed cycle, and since each stratum is itself ordered
+	breadth-first by video, the result reads like a rota — det_gap on clip A,
+	then det_missed on clip B, then the same pair again a few rows later. It is
+	balanced but it does not feel random, and an annotator reads the sequence,
+	not the distribution.
+
+	Shuffling inside the round, rather than shuffling the whole list, keeps the
+	guarantee the quotas exist for: every window of one round still holds one
+	frame from each stratum, so stopping after any prefix leaves a balanced
+	increment rather than one that is balanced only in expectation. That matters
+	here because sessions get interrupted, not finished.
+	"""
 	queues = {s: list(items) for s, items in selected.items() if items}
 	order = []
 	while queues:
+		round_ = []
 		for stratum in list(queues.keys()):
 			if not queues[stratum]:
 				del queues[stratum]
 				continue
 			stem, frame, score, detail = queues[stratum].pop(0)
-			order.append((stem, frame, stratum, score, detail))
+			round_.append((stem, frame, stratum, score, detail))
+		if rng is not None:
+			rng.shuffle(round_)
+		order.extend(round_)
 	return order
 
 
@@ -771,7 +789,7 @@ def mine(project_arg, budget, fps, min_spacing_s, max_per_video, quotas,
 		want = int(round(budget * quotas.get(stratum, 0)))
 		flag = '' if got >= want else f"  (quota {want}, short by {want - got})"
 		log(f"  {stratum:<12} {got:>4} kept of {avail:>6} available{flag}")
-	order = interleave(selected)
+	order = interleave(selected, rng)
 
 	if out_path is None:
 		# Beside the cached frames, not in output/: the list and the frames it
@@ -954,6 +972,9 @@ def _main():
 					help='Only write the target list; do not decode the frames ahead of time')
 	ap.add_argument('--precache-workers', type=int, default=None,
 					help='Parallel decoders (default: the mining_precache_workers setting)')
+	ap.add_argument('--shuffle-existing', action='store_true',
+					help='Re-order the rows of the current target list and exit. Changes the '
+						 'order only — the selection, and so the session, is preserved.')
 	ap.add_argument('--no-animation-cache', action='store_true',
 					help='Skip the animation buffer (most of the disk cost; the zoom pane '
 						 'then shows a still)')
@@ -967,6 +988,16 @@ def _main():
 	# INI first, then the flag, so a one-off run can lean further without
 	# editing the project's own preference.
 	_proj = load_project(project)
+	if args.shuffle_existing:
+		path = args.out or frame_cache.targets_path(
+			frame_cache.cache_dir(_proj['project_dir']))
+		n = frame_cache.shuffle_targets(path, args.seed)
+		if n:
+			print(f"Shuffled {n} pending row(s) in {path}.")
+		else:
+			print(f"Nothing to shuffle in {path}.")
+		return 0
+
 	quotas = parse_quota_overrides(_proj['quota_overrides'], DEFAULT_QUOTAS)
 	quotas = parse_quota_overrides(args.quota, quotas)
 	max_per_video = args.max_per_video if args.max_per_video is not None else _proj['max_per_video']

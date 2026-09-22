@@ -444,6 +444,30 @@ def test_default_quotas_sum_to_one():
 	assert abs(sum(DEFAULT_QUOTAS.values()) - 1.0) < 1e-9, DEFAULT_QUOTAS
 
 
+def test_interleave_shuffles_inside_a_round_but_keeps_it_balanced():
+	"""The order must stop reading like a rota without giving up the property the
+	quotas exist for: any whole round is still one frame per stratum."""
+	selected = {s: [(f'clip{i}', i * 100, 1.0, '') for i in range(10)]
+				for s in ('det_gap', 'flicker', 'rare_class', 'random')}
+	plain = interleave(selected)
+	mixed = interleave(selected, random.Random(7))
+
+	assert sorted(plain) == sorted(mixed), "shuffling must not add or drop rows"
+	assert plain != mixed, "an rng was given and the order did not change"
+	# Every consecutive block of 4 holds each stratum exactly once.
+	for start in range(0, len(mixed), 4):
+		block = [row[2] for row in mixed[start:start + 4]]
+		assert sorted(block) == ['det_gap', 'flicker', 'random', 'rare_class'], block
+	# The plain cycle is what we are moving away from: fixed stratum order.
+	assert [r[2] for r in plain[:4]] == [r[2] for r in plain[4:8]], plain[:8]
+
+
+def test_interleave_is_reproducible_for_a_seed():
+	selected = {s: [(f'clip{i}', i, 1.0, '') for i in range(6)]
+				for s in ('a', 'b', 'c')}
+	assert interleave(selected, random.Random(3)) == interleave(selected, random.Random(3))
+
+
 def test_rare_class_holds_the_largest_share():
 	"""The imbalance is the project's binding constraint, so the stratum that
 	can move a starved class outranks the ones that refine a well-fed one."""
