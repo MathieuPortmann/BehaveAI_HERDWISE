@@ -514,6 +514,22 @@ def prune_targets(path, is_annotated):
     return removed
 
 
+def shuffle_targets(path, seed=None):
+    """Re-order the pending rows of an existing list, in place.
+
+    For a list already being worked through: re-running the miner would produce
+    a different selection and throw away the session, so the order is changed
+    without touching which frames are in it. Returns the number of rows moved.
+    """
+    import random
+    fieldnames, rows = read_targets(path)
+    if len(rows) < 2:
+        return 0
+    random.Random(seed).shuffle(rows)
+    _write_targets(path, fieldnames, rows)
+    return len(rows)
+
+
 def drop_target(path, video_label, frame):
     """Remove the row for one frame, once it has been annotated.
 
