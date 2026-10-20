@@ -1,32 +1,68 @@
-# Port upstream v1.4.0 — notes de rebase et reste à faire
+# Porting the fork onto upstream BehaveAI v1.4.0
 
-Étape 2 faite : 2.1 .gitattributes, 2.2 tracker partagé, 2.3 ratios + compat px, 2.4 fusion des flux, 2.5 entraînement orientation, 2.6 inférence OBB, 2.7 en partie (auto-annotation OBB + dessin OBB à l'écran).
+The fork's history (135 commits, from v1.3.0+8 `7b69305`) was rebased onto
+upstream `v1.4.0` (`df3095f`, "Orientation and OBB support" + "Kalman tracker and
+Linux live update"). The pre-rebase state is tagged `herdwise-pre-v1.4.0`.
 
-## Reste 2.7 (annotation OBB)
-- _apply_classes_to_selected_boxes, _select_box_at, filtre des boîtes en attente : gérer les boîtes dict (cls/sec_cls/sp_cls/age_cls).
-- on_obb_click : créer la boîte en attente (cls=-1) + sp_cls/age_cls actifs, et la sélectionner (flux boîte d'abord).
-- _save_annotation_oriented : séparation par vidéo (is_holdout_video), découpes secondaires au format pool (annot_*_crop/<secondaire>/ + __none__), découpes espèce/âge, filtre des boîtes en attente, offset motion seulement si not union_labels.
+## How the rebase was resolved
 
-## Notes de rebase
-# Notes de rebase -> à reprendre à l'étape 2
+- Rule: inside a conflict the fork's logic wins; upstream additions that do not
+  overlap are kept as they are; an upstream block dropped inside a conflict is
+  listed below and was re-ported afterwards in its own commit.
+- `-X renormalize -X ignore-space-at-eol`: both sides had converted CRLF to LF
+  on their own. `.gitattributes` now pins the endings.
+- `3965370` (guard `__main__` for Windows) re-indents half of
+  `BehaveAI_classify_track.py`; it was replayed by a script that reproduces the
+  original commit byte for byte, rather than by line merging.
+- The merge `79b2738` (herdwise/activity-budget) was linearised: its side-branch
+  commit was replaced by the merge's net change on its first parent.
+- Checks after the rebase: every fork-only file identical to the pre-rebase tag;
+  every fork-added line either present or replaced by an equivalent (listed);
+  no CR in any `.py`; test suite green.
 
-- [classify_track] 3965370 (garde __main__) rejoué par transformation scriptée (guard_main.py, validée octet par octet sur l'original). Le bloc upstream d'entraînement des modèles d'orientation (`ornt_static_models` / `ORNT_TRAIN_KWARGS` / `_orient_conf` / `_disambiguate_head_tail`) reste au niveau module, HORS de la garde : à déplacer dans la garde (le respawn Windows réexécuterait maybe_retrain).
-- [history] 9694579 était déjà cassé dans l'historique d'origine (IndentationError dans classify_track), réparé par 3965370 : toléré.
-- [classify_track] fd92db4: input/output = project_dir (fork) a écrasé l'usage de resolve_project_path() d'upstream (input_folder/output_folder lus de l'INI) — vérifier en fin de rebase que resolve_project_dirs (fork) couvre ces clés.
-- [classify_track] a961284 (Re-ID intra-vidéo) : tracker Kalman EN LIGNE de la fork conservé (avec Re-ID, plus tard retirée) ; `iou` fork conservé au lieu de `iou = bg.iou` ; KalmanTracker(px) au lieu du KalmanTracker upstream (ratios, frames_per_step) ; `tracker.update(cents, ...)` au lieu de `dets_for_tracker` avec `bg.detection_scale`. Clés ratio upstream (match_distance_ratio, centroid_merge_ratio) gardées en plus des clés px. => étape 2.2/2.3/2.4.
-- [history] Merge 79b2738 (herdwise/activity-budget) linéarisé : 323e132 (branche annexe partie de 7b69305) remplacé par l'apport net du merge sur sa 1re parente (diff ae5ca93..79b2738 = 7 lignes de settings_gui), commit avec le message du merge.
-- [settings_gui] d28fe58 (aide en ligne / thème) : mise en page fork (help_label/help_line, compteur t/k) conservée ; widgets upstream insérés dedans : Box shape (box_shape_var + trace) et self.primary_classifier_combo ; dominant_source défaut = 'motion' (changement upstream). Onglet Tracking : version fork (clés px, IntVar, bruits Kalman 0.01/0.01/0.2) au lieu des ratios upstream (DoubleVar, 2.5/0.7, 0.05/0.1/0.1) — MAIS les lignes load/save avaient été prises côté upstream (ratio) en cbfbdf8 -> incohérence px/ratio transitoire, à régler à l'étape 2.8.
-- [1c53200 pool secondaire] Résolu en combinant : logique fork (pool partagé, 2 modèles par flux, allowed_secondary_idx, classify_secondary, multi-sélection, boîtes "pending", zoom molette) + ajouts upstream (OBB : recadrage orienté dans classify_track, _box_bbox_topleft_and_cls/_apply_secondary_match dans index_annotations, draw/save/delete orientés dans annotation & inspect, temp_obb, label_segments bicolores, active_primary qui saute les '0', ornt models dans live). Auto-annotate (boîtes) : fusion upstream merge_source_detections + classify_secondary fork.
-  RESTE (étape 2.7) : `_auto_annotate_local_oriented` / helpers OBB d'annotation (≈L771-781) utilisent encore secondary_static_models / secondary_motion_models (dicts par primaire supprimés par la fork) -> NameError en mode oriented ; à rebrancher sur classify_secondary + recadrage orienté.
-- [classify_track] 7858806 (train_in_subprocess) : les appels model.train(**extra_train_kwargs) upstream remplacés par train_in_subprocess fork ; extra_train_kwargs (ORNT_TRAIN_KWARGS) N'EST PLUS transmis -> étape 2.5 (via train_overrides).
-- [annotation] 3adb6a6 (épaisseur/police selon le zoom th/fs) : appliqué aux tracés boîtes ; _draw_oriented_boxes_on_image utilise encore line_thickness/font_size -> étape 2.7.
-- [annotation] 9d1a77d (dessin en coordonnées écran via to_screen/xf) : temp_obb calculé avant le zoom et passé au nouvel appel ; MAIS la branche oriented de draw_boxes_on_image (_draw_oriented_boxes_on_image, _draw_temp_obb_preview) dessine en coordonnées natives sur une image écran -> boîtes OBB mal placées : passer les coins par xf à l'étape 2.7.
-- [0413e41 espèce/âge] Combiné : 4 champs espèce/âge en fin de tuple (fork) intégrés dans les helpers upstream (_build_loaded_box, _apply_secondary_match qui préserve les champs de fin, _attach_species_and_age_crops via _box_bbox_topleft_and_cls) ; boîtes OBB (dict) reçoivent sp_cls/sp_conf/age_cls/age_conf. CSV : x1..y2, species/age, puis angle/width/length (OBB). Auto-annotate fusionné : espèce/âge classés après merge_source_detections. Réglages OBB (oriented, *_ornt_base_dir) sortis au niveau module avant _load_ethogram_globals.
-  RESTE (2.6/2.7) : étiquette espèce/âge non dessinée pour les OBB (draw_oriented_box) ; _classify_species_and_age / classify_species utilisent un recadrage axis-aligned ; _auto_annotate_local_oriented ne remplit pas espèce/âge ; dicts OBB d'annotation (sp_cls...) pas lus par _species_age_label (box[-4]).
-- [c7cb98f renderer partagé behaveai_render] Boîtes : renderer fork (draw_labeled_detection / _draw) remplace les retouches upstream (étiquette bicolore label_segments, contour secondaire décalé +1) -> à éventuellement porter dans behaveai_render (cosmétique). OBB : inchangé (bg.draw_oriented_box), n'utilise pas le renderer ni display_scale -> 2.6/2.7.
-- [settings_gui] df2f492 (tracker sélectionnable) : load/save fork en px (match_distance_thresh...) -> l'incohérence px/ratio notée en d28fe58 est résolue côté fork ; case merge_aware upstream conservée (grille k). Ratios upstream à réintroduire en 2.8 (avec compat px).
-- [classify_track] 3a940c2 : filtre zéro-surface (fork) + fusion des flux upstream bg.merge_source_detections(centroid_merge_ratio) — la boucle de fusion px de la fork était identique à la base, donc la version upstream s'applique (vérifié). centroid_merge_thresh (px) n'est plus utilisé ici -> compat px en 2.3.
-- [classify_track] 36c9b58 (colonnes CSV par flux, record_stream_verdict) : la fork modifie réellement la boucle de fusion -> fusion EN LIGNE fork (px, centroid_merge_thresh) rétablie à la place de bg.merge_source_detections ; conséquence : head/tail/width (OBB) ne traversent plus la fusion dans classify_track. Étape 2.4 : rebrancher bg.merge_source_detections avec des hooks on_match/on_new pour record_stream_verdict + champs fork. Colonne CSV `source` ajoutée après espèce/âge, avant les colonnes OBB.
-- [annotation] 4ef709a (cache de frames) : décodage en ligne remplacé par le cache fork ; le correctif upstream de fenêtre de lecture ((base_N - 1) * step + 1 au lieu de frameWindow) est à vérifier/porter dans behaveai_frame_cache.py.
-- [27e610a entraînement croisé] annotation/classify/live : détections OBB upstream lisent static_label_classes / motion_label_classes ; auto-annotate fusionné : index global par primary_classes.index(nom) + classify_secondary(source=...). index_annotations : offset motion seulement si not union_labels (y compris _build_loaded_box). Regenerate : static_split/motion_split + recrop (fork) + regenerate_crops_for_frame (upstream).
-  RESTE (2.9) : regenerate_crops_for_frame (upstream) — partie secondaire vise la disposition par primaire (no-op dans le pool fork) -> la réduire aux crops d'orientation ; read_boxes_with_class(motion, offset=len(static)) faux en mode union_labels.
+## Upstream changes and where they ended up
+
+| Upstream v1.4.0 change | Status |
+|---|---|
+| `box_geometry.py`, `kalman_tracker.py` (new modules) | Kept as is; `box_geometry` gains `merge_source_detections` hooks and `box_*` shape accessors |
+| Shared Kalman tracker (ratios of body size) | Used by `tracker_type=kalman` in classify_track and live (the fork's inline copy, which read removed keys, is gone); BoT-SORT stays the default |
+| Tracking thresholds as ratios (`match_distance_ratio`, `centroid_merge_ratio`, `[kalman] *_ratio`) | Adopted; legacy pixel keys converted by `behaveai_config.resolve_tracking_ratios` (median annotated body size); GUI shows/saves ratios |
+| `merge_source_detections` (static/motion merge) | Used by classify_track (with `record_stream_verdict` as `on_match` hook), live, annotation auto-annotate, and mirrored by `BehaveAI_evaluate_detection` |
+| OBB detection in classify_track / live | Kept; detection reads `static_label_classes`/`motion_label_classes` (cross-stream training); SAHI refused in oriented mode |
+| OBB tracking | BoT-SORT/ByteTrack fed `xywhr` (rotated IoU) |
+| OBB crops for secondary / species / age | Masked rotated crop everywhere (classify_track, annotation, inspector, Regenerate recrop) |
+| Orientation (head/tail) classifiers, `ORNT_TRAIN_KWARGS` | Trained through the fork's training subprocess (`extra_train_kwargs` -> `train_overrides`), inside the `__main__` guard |
+| OBB annotation (3-click head/tail/width) | Kept, on the fork's box-first workflow (pending + selected; Ctrl+click selects); drawn in screen space with the shared renderer's sizing |
+| Upstream oriented save (annotation, inspector) | Replaced by one save routine for both shapes (whole-video holdout, pooled crops + `__none__`, species/age, cross-stream rules) |
+| Secondary models per primary class | Not adopted: the fork's shared pool with two per-stream classifiers stays |
+| `regenerate_crops_for_frame` | Limited to orientation crops (secondary crops are rebuilt by `--recrop` in the pooled layout) |
+| Frame-window fix `(base_N - 1) * step + 1` | Applied to `behaveai_frame_cache.py` (the image shown for frame f was f - frame_skip when frame_skip > 0) |
+| Settings GUI: box shape, OBB classifier options, ratio fields | Integrated in the fork's tabs (help lines, counters) |
+| Two-colour label segments, outward-nudged secondary outline | Box mode uses the fork's shared renderer (`behaveai_render`) instead; oriented mode keeps upstream's look |
+| Linux launcher / live update | Kept as is |
+
+## Fork tools and oriented boxes
+
+| Tool | Oriented support |
+|---|---|
+| `BehaveAI_tiling.py` / SAHI | Refused with an explicit error (axis-aligned only) |
+| `BehaveAI_augmentation.py` | Flips transform the 4 corners (convention kept); shear stays refused for both shapes |
+| `BehaveAI_evaluate_detection.py` | GT and OBB predictions scored on their envelopes |
+| `BehaveAI_mine_frames.py`, `BehaveAI_bootstrap_species.py` | Oriented labels read as envelopes |
+| `behaveai_drone/horizon_geometry.py` | Uses the true head-tail `length` column for the ground-plane fit |
+| Stitching, drone correction, metric geometry, activity budget, complex features | Read the tracking CSV by column name; oriented columns (`angle_deg`, `width`, `length`) are appended after the existing ones |
+
+## Fixes found on the way (pre-existing in the fork)
+
+- Dataset inspector: saving a reloaded frame unpacked 12-field boxes into 8
+  names; relabeling and crop re-attachment dropped species/age.
+- Settings GUI: `centroid_merge` loaded from the pixel key but saved under the
+  ratio key.
+- `behaveai_frame_cache`: frame-skip offset (see above).
+
+## Known limits
+
+- SAHI tiling is axis-aligned only.
+- Oriented boxes are evaluated (detection) and matched (MOT ground truth) on their
+  axis-aligned envelopes.
+- Reannotating the horse dataset with oriented boxes is a separate task.

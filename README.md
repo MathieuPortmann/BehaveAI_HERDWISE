@@ -1,5 +1,7 @@
 This repository is a fork of the original BehaveAI project located at https://github.com/troscianko/BehaveAI and led by Jolyon Troscianko.
 
+Its history is based on upstream **BehaveAI v1.4.0** (oriented bounding boxes, shared Kalman tracker); how the fork's changes were reconciled with that release is recorded in [docs/upstream_v1.4.0_port_checklist.md](docs/upstream_v1.4.0_port_checklist.md).
+
 <img width="400" height="69" alt="BehaveAI_400" src="https://github.com/user-attachments/assets/6fb5cd16-d266-4e8b-9513-1734a45813bf" />
 
 # Fork of BehaveAI
