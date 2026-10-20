@@ -603,3 +603,75 @@ def best_head_tail_orientation(crop_img, head, tail, width, orient_conf_fn):
 			best_conf = conf
 			best = (h, t, w)
 	return best if best is not None else (head, tail, width)
+
+
+# --------------------- in-memory box shapes (annotation tools) ---------------------
+# The annotation tool and the dataset inspector hold axis-aligned boxes as tuples
+# (x1, y1, x2, y2, cls, ...) and oriented boxes as dicts (head/tail/width/cls/...).
+# These accessors let one save/selection routine serve both shapes.
+
+def box_cls(b):
+	if isinstance(b, dict):
+		return b.get('cls', -1)
+	return b[4] if len(b) > 4 else -1
+
+
+def box_sec(b, hierarchical):
+	if isinstance(b, dict):
+		return b.get('sec_cls', -1)
+	return b[5] if (hierarchical and len(b) > 5) else -1
+
+
+def box_species_age(b):
+	"""(species_idx, age_idx); tuples keep them in their last 4 slots."""
+	if isinstance(b, dict):
+		return b.get('sp_cls', -1), b.get('age_cls', -1)
+	if len(b) >= 10:
+		return b[-4], b[-2]
+	return -1, -1
+
+
+def box_corners(b):
+	return corners_from_head_tail_width(b['head'], b['tail'], b['width'])
+
+
+def box_topleft(b):
+	"""Integer top-left of the axis-aligned envelope - the x1_y1 of crop file names."""
+	if isinstance(b, dict):
+		x1, y1, _, _ = axis_aligned_bounds(box_corners(b))
+		return int(x1), int(y1)
+	return int(round(b[0])), int(round(b[1]))
+
+
+def box_crop(src, b):
+	if isinstance(b, dict):
+		return crop_black_masked(src, box_corners(b))
+	x1, y1, x2, y2 = (int(round(v)) for v in b[:4])
+	return src[y1:y2, x1:x2]
+
+
+def box_block(img, b, thickness=1):
+	"""Grey the box out of the other stream's training image (cross-stream blocking)."""
+	if isinstance(b, dict):
+		cv2.fillPoly(img, [np.array(box_corners(b), dtype=np.int32)], (128, 128, 128))
+	else:
+		x1, y1, x2, y2 = (int(round(v)) for v in b[:4])
+		cv2.rectangle(img, (x1, y1), (x2, y2), (128, 128, 128), -thickness)
+
+
+def box_contains(b, x, y):
+	if isinstance(b, dict):
+		return point_in_corners(x, y, box_corners(b))
+	return b[0] <= x <= b[2] and b[1] <= y <= b[3]
+
+
+def box_label_line(b, cls_in_file, w, h):
+	"""One YOLO label line for the box (8 normalised corners when oriented)."""
+	if isinstance(b, dict):
+		return write_label_line({'cls': cls_in_file, 'corners_n': norm_corners(box_corners(b), w, h)}, oriented=True)
+	x1, y1, x2, y2 = b[0], b[1], b[2], b[3]
+	xc = (x1 + x2) / 2 / w
+	yc = (y1 + y2) / 2 / h
+	bw = abs(x2 - x1) / w
+	bh = abs(y2 - y1) / h
+	return f"{cls_in_file} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}\n"

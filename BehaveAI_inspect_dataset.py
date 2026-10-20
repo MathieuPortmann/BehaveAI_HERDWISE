@@ -451,8 +451,7 @@ def load_item(idx):
 		# build map of boxes keyed by (x1, y1, primary_name) -> list of box indices
 		box_index = {}
 		for bi, b in enumerate(boxes):
-			bx1 = int(round(b[0])); by1 = int(round(b[1]))
-			box_index.setdefault((bx1, by1), []).append(bi)
+			box_index.setdefault(bg.box_topleft(b), []).append(bi)
 
 		# helper to parse crop filename format: <video_label>_<frame>_<x1>_<y1>.<ext>
 		def _parse_crop_filename(fn):
@@ -502,8 +501,11 @@ def load_item(idx):
 							if cand in box_index:
 								for bi in box_index[cand]:
 									b = boxes[bi]
-									if len(b) >= 8:
-										boxes[bi] = (b[0], b[1], b[2], b[3], b[4], sec_idx, b[6], b[7])
+									if isinstance(b, dict):
+										b['sec_cls'] = sec_idx
+									elif len(b) >= 8:
+										# only the secondary slot changes; trailing species/age stay
+										boxes[bi] = tuple(b[:5]) + (sec_idx,) + tuple(b[6:])
 									else:
 										primary_cls = b[4] if len(b) > 4 else 0
 										conf = b[6] if len(b) > 6 else -1
@@ -688,15 +690,25 @@ def _scaled_corners_and_head(box):
 
 
 def _draw_oriented_boxes(frame):
-	for box in boxes:
+	for bi, box in enumerate(boxes):
 		corners, head = _scaled_corners_and_head(box)
+		if bi in g_selected_boxes:
+			cv2.polylines(frame, [np.array(bg.inset_corners(corners, -(line_thickness + 5)), dtype=np.int32)],
+						  True, (0, 255, 255), 1, cv2.LINE_AA)
 		primary_cls = box['cls']
-		pcol = primary_colors[primary_cls] if (primary_cls is not None and primary_cls < len(primary_colors)) else (255,255,255)
+		if primary_cls is None or primary_cls < 0 or primary_cls >= len(primary_classes):
+			# Pending / unclassified box (no primary chosen yet), as for axis-aligned boxes.
+			cv2.polylines(frame, [np.array(corners, dtype=np.int32)], True, (0, 0, 255), max(1, line_thickness), cv2.LINE_AA)
+			cv2.putText(frame, "? choose primary", (int(corners[0][0]), max(int(corners[0][1]) - 6, 10)),
+						cv2.FONT_HERSHEY_SIMPLEX, font_size, (0, 0, 255), line_thickness, cv2.LINE_AA)
+			continue
+		pcol = primary_colors[primary_cls] if primary_cls < len(primary_colors) else (255,255,255)
 		conf = box.get('conf', -1)
 
 		if hierarchical_mode:
 			secondary_cls = box.get('sec_cls', -1)
-			scol = secondary_colors[secondary_cls] if (secondary_cls is not None and secondary_cls != -1 and secondary_cls < len(secondary_colors)) else pcol
+			# -1 = none chosen, -2 = explicit "none" (__none__): neither has a colour of its own
+			scol = secondary_colors[secondary_cls] if (secondary_cls is not None and 0 <= secondary_cls < len(secondary_colors)) else pcol
 
 			if primary_classes[primary_cls] in ignore_secondary:
 				label = f"{primary_classes[primary_cls].upper()}"
@@ -713,7 +725,7 @@ def _draw_oriented_boxes(frame):
 				inner_corners = bg.inset_corners(corners, -1)
 				cv2.polylines(frame, [np.array(inner_corners, dtype=np.int32)], True, scol, inner_th, cv2.LINE_AA)
 				label = [(f"{primary_classes[primary_cls].upper()}", pcol)]
-				if secondary_cls is not None and secondary_cls != -1 and secondary_cls < len(secondary_classes):
+				if secondary_cls is not None and 0 <= secondary_cls < len(secondary_classes):
 					label.append((f" {secondary_classes[secondary_cls]}", scol))
 
 			cv2.circle(frame, (int(head[0]), int(head[1])), int(max(3, line_thickness * 2) * 1.5), pcol, -1, cv2.LINE_AA)
@@ -983,143 +995,16 @@ def _save_ornt_crops_overwrite(box, primary_class_name, base, motion_ann_frame, 
 			cv2.imwrite(os.path.join(null_dir, f"{base}_{i}.jpg"), rotated)
 
 
-def _save_annotation_oriented_overwrite():
-	global items, current_idx, fr, original_frame, boxes, grey_boxes, annot_count
-	item = items[current_idx]
-	base = item['basename']
-
-	deleted = annotation_index.delete_frame(base)
-	if deleted:
-		print("Overwriting existing annotation")
-
-	static_img_dir = item.get('static_origin_img_dir')
-	static_lbl_dir = item.get('static_origin_lbl_dir')
-	motion_img_dir = None
-	motion_lbl_dir = None
-	if item.get('motion_img'):
-		if motion_train_images_dir in item.get('motion_img', ''):
-			motion_img_dir = motion_train_images_dir; motion_lbl_dir = motion_train_labels_dir
-		else:
-			motion_img_dir = motion_val_images_dir; motion_lbl_dir = motion_val_labels_dir
-	else:
-		if static_img_dir and 'annot_motion' in static_img_dir:
-			motion_img_dir = static_img_dir
-			motion_lbl_dir = static_lbl_dir
-
-	h, w = original_frame.shape[:2]
-	static_ann_frame = fr.copy()
-	motion_ann_frame = original_frame.copy()
-	for gx1, gy1, gx2, gy2 in grey_boxes:
-		cv2.rectangle(static_ann_frame, (gx1, gy1), (gx2, gy2), (128, 128, 128), -line_thickness)
-		cv2.rectangle(motion_ann_frame, (gx1, gy1), (gx2, gy2), (128, 128, 128), -line_thickness)
-
-	static_count = 0; motion_count = 0
-	for box in boxes:
-		primary_cls = box['cls']
-		corners = bg.corners_from_head_tail_width(box['head'], box['tail'], box['width'])
-		poly = np.array(corners, dtype=np.int32)
-		if primary_cls < len(primary_static_classes):
-			static_count += 1
-			if static_blocks_motion == 'true':
-				cv2.fillPoly(motion_ann_frame, [poly], (128, 128, 128))
-		else:
-			motion_count += 1
-			if motion_blocks_static == 'true':
-				cv2.fillPoly(static_ann_frame, [poly], (128, 128, 128))
-
-	if static_img_dir and (static_count > 0 or save_empty_frames == 'true'):
-		cv2.imwrite(os.path.join(static_img_dir, base + '.jpg'), static_ann_frame)
-		if static_lbl_dir:
-			with open(os.path.join(static_lbl_dir, base + '.txt'), 'w') as f:
-				for box in boxes:
-					if box['cls'] < len(primary_static_classes):
-						corners = bg.corners_from_head_tail_width(box['head'], box['tail'], box['width'])
-						corners_n = bg.norm_corners(corners, w, h)
-						f.write(bg.write_label_line({'cls': box['cls'], 'corners_n': corners_n}, oriented=True))
-
-	if motion_img_dir and (motion_count > 0 or save_empty_frames == 'true'):
-		cv2.imwrite(os.path.join(motion_img_dir, base + '.jpg'), motion_ann_frame)
-		if motion_lbl_dir:
-			with open(os.path.join(motion_lbl_dir, base + '.txt'), 'w') as f:
-				for box in boxes:
-					if box['cls'] >= len(primary_static_classes):
-						corners = bg.corners_from_head_tail_width(box['head'], box['tail'], box['width'])
-						corners_n = bg.norm_corners(corners, w, h)
-						cls_in_file = box['cls'] - len(primary_static_classes)
-						f.write(bg.write_label_line({'cls': cls_in_file, 'corners_n': corners_n}, oriented=True))
-
-	mask_content = ""
-	for gx1, gy1, gx2, gy2 in grey_boxes:
-		mask_content += f"{gx1} {gy1} {gx2} {gy2}\n"
-	if static_lbl_dir:
-		static_mask_dir = static_lbl_dir.replace('labels', 'masks')
-		os.makedirs(static_mask_dir, exist_ok=True)
-		with open(os.path.join(static_mask_dir, base + '.mask.txt'), 'w') as f:
-			f.write(mask_content)
-	if motion_lbl_dir:
-		motion_mask_dir = motion_lbl_dir.replace('labels', 'masks')
-		os.makedirs(motion_mask_dir, exist_ok=True)
-		with open(os.path.join(motion_mask_dir, base + '.mask.txt'), 'w') as f:
-			f.write(mask_content)
-
-	created_crops = set()
-	for box in boxes:
-		primary_cls = box['cls']
-		primary_class_name = primary_classes[primary_cls]
-		corners = bg.corners_from_head_tail_width(box['head'], box['tail'], box['width'])
-		x1, y1, _, _ = bg.axis_aligned_bounds(corners)
-
-		if hierarchical_mode:
-			secondary_cls = box.get('sec_cls', -1)
-			if secondary_cls is not None and secondary_cls != -1:
-				secondary_class_name = secondary_classes[secondary_cls]
-				fname = f"{base}_{x1}_{y1}.jpg"
-
-				if motion_cropped_base_dir:
-					motion_crop = bg.crop_black_masked(motion_ann_frame, corners)
-					if motion_crop is not None and motion_crop.size > 0:
-						m_dir = os.path.join(motion_cropped_base_dir, primary_class_name, secondary_class_name)
-						os.makedirs(m_dir, exist_ok=True)
-						m_path = os.path.join(m_dir, fname)
-						cv2.imwrite(m_path, motion_crop)
-						created_crops.add(m_path)
-
-				if static_cropped_base_dir:
-					static_crop = bg.crop_black_masked(static_ann_frame, corners)
-					if static_crop is not None and static_crop.size > 0:
-						s_dir = os.path.join(static_cropped_base_dir, primary_class_name, secondary_class_name)
-						os.makedirs(s_dir, exist_ok=True)
-						s_path = os.path.join(s_dir, fname)
-						cv2.imwrite(s_path, static_crop)
-						created_crops.add(s_path)
-
-		if oriented:
-			# always saved for oriented projects, regardless of disambiguate_head_tail, so the
-			# training data is already there if the user later switches this setting on
-			_save_ornt_crops_overwrite(box, primary_class_name, base, motion_ann_frame, static_ann_frame)
-
-	orig = item.get('_orig_secondary_crops', set())
-	orig.update(created_crops)
-	item['_orig_secondary_crops'] = orig
-
-	print(f"Saved and overwrote annotation for {base}")
-	annot_count += 1
-
-
-# ---------- SAVING: overwrite the *same* files we loaded --------------------
 def save_annotation_and_overwrite_current():
 	"""Overwrite the image(s), label(s) and mask(s) for the current item with the modified boxes/grey_boxes.
 	   Respects original origin directories so we don't shuffle train/val assignments.
 	"""
 	global items, current_idx, fr, original_frame, boxes, grey_boxes, annot_count
-	if oriented:
-		_save_annotation_oriented_overwrite()
-		return
 	# Drop unclassified (pending) boxes — they have no primary class yet.
-	pending = [b for b in boxes if (len(b) <= 4 or b[4] is None or b[4] < 0)]
+	pending = [b for b in boxes if bg.box_cls(b) is None or bg.box_cls(b) < 0]
 	if pending:
 		print(f"Skipping {len(pending)} unclassified box(es) — assign a primary class first.")
-		boxes = [b for b in boxes if not (len(b) <= 4 or b[4] is None or b[4] < 0)]
+		boxes = [b for b in boxes if not (bg.box_cls(b) is None or bg.box_cls(b) < 0)]
 	item = items[current_idx]
 	base = item['basename']
 
@@ -1158,10 +1043,7 @@ def save_annotation_and_overwrite_current():
 	# Count static vs motion boxes (based on primary class index)
 	static_count = 0; motion_count = 0
 	for box in boxes:
-		if hierarchical_mode:
-			x1, y1, x2, y2, primary_cls, _, _, _ = box
-		else:
-			x1, y1, x2, y2, primary_cls, _ = box
+		primary_cls = bg.box_cls(box)
 		if primary_both_streams:
 			# Both detectors train on every box: it belongs to both datasets, and
 			# neither stream blocks the other (the flags are forced off at startup).
@@ -1170,11 +1052,11 @@ def save_annotation_and_overwrite_current():
 		elif primary_cls < len(primary_static_classes):
 			static_count += 1
 			if static_blocks_motion == 'true':
-				cv2.rectangle(motion_ann_frame, (x1, y1), (x2, y2), (128,128,128), -line_thickness)
+				bg.box_block(motion_ann_frame, box, line_thickness)
 		else:
 			motion_count += 1
 			if motion_blocks_static == 'true':
-				cv2.rectangle(static_ann_frame, (x1, y1), (x2, y2), (128,128,128), -line_thickness)
+				bg.box_block(static_ann_frame, box, line_thickness)
 
 	# write images (overwrite)
 	if static_img_dir and (static_count > 0 or save_empty_frames == 'true'):
@@ -1185,16 +1067,9 @@ def save_annotation_and_overwrite_current():
 			out_static_lbl = os.path.join(static_lbl_dir, base + '.txt')
 			with open(out_static_lbl, 'w') as f:
 				for box in boxes:
-					if hierarchical_mode:
-						x1, y1, x2, y2, primary_cls, _, _, _ = box
-					else:
-						x1, y1, x2, y2, primary_cls, _ = box
+					primary_cls = bg.box_cls(box)
 					if primary_both_streams or primary_cls < len(primary_static_classes):
-						xc = (x1 + x2) / 2 / w
-						yc = (y1 + y2) / 2 / h
-						bw = abs(x2 - x1) / w
-						bh = abs(y2 - y1) / h
-						f.write(f"{primary_cls} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}\n")
+						f.write(bg.box_label_line(box, primary_cls, w, h))
 	# write motion images & labels
 	if motion_img_dir and (motion_count > 0 or save_empty_frames == 'true'):
 		out_motion_img_path = os.path.join(motion_img_dir, base + '.jpg')
@@ -1203,17 +1078,10 @@ def save_annotation_and_overwrite_current():
 			out_motion_lbl = os.path.join(motion_lbl_dir, base + '.txt')
 			with open(out_motion_lbl, 'w') as f:
 				for box in boxes:
-					if hierarchical_mode:
-						x1, y1, x2, y2, primary_cls, _, _, _ = box
-					else:
-						x1, y1, x2, y2, primary_cls, _ = box
+					primary_cls = bg.box_cls(box)
 					if primary_both_streams or primary_cls >= len(primary_static_classes):
 						cls_in_file = primary_cls if primary_both_streams else primary_cls - len(primary_static_classes)
-						xc = (x1 + x2) / 2 / w
-						yc = (y1 + y2) / 2 / h
-						bw = abs(x2 - x1) / w
-						bh = abs(y2 - y1) / h
-						f.write(f"{cls_in_file} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}\n")
+						f.write(bg.box_label_line(box, cls_in_file, w, h))
 
 	# write mask files (to both static & motion mask dirs if both present; prefer existing dirs)
 	mask_content = ""
@@ -1242,13 +1110,11 @@ def save_annotation_and_overwrite_current():
 			base = item['basename']  # already in the "<video>_<frame>" format
 			created_crops = set()
 			for b in boxes:
-				# unpack robustly for both hierarchical and non-hierarchical formats
-				if len(b) >= 6:
-					x1_b = int(round(b[0])); y1_b = int(round(b[1])); x2_b = int(round(b[2])); y2_b = int(round(b[3]))
-					primary_idx = int(b[4])
-					secondary_idx = int(b[5])
-				else:
+				primary_idx = bg.box_cls(b)
+				secondary_idx = bg.box_sec(b, hierarchical_mode)
+				if primary_idx is None or secondary_idx is None:
 					continue
+				x1_b, y1_b = bg.box_topleft(b)
 
 				# Determine the crop class folder: a real secondary, or the explicit __none__
 				# negative for a secondary-eligible primary; otherwise no crop.
@@ -1278,7 +1144,7 @@ def save_annotation_and_overwrite_current():
 					os.makedirs(c_dir, exist_ok=True)
 					c_path = os.path.join(c_dir, fname)
 					try:
-						crop = crop_src[y1_b:y2_b, x1_b:x2_b]
+						crop = bg.box_crop(crop_src, b)
 						if hasattr(crop, "size") and crop.size:
 							cv2.imwrite(c_path, crop)
 							created_crops.add(c_path)
@@ -1292,6 +1158,12 @@ def save_annotation_and_overwrite_current():
 			item['_orig_secondary_crops'] = orig
 	except Exception as e:
 		print(f"Warning during secondary-crop creation: {e}")
+
+	if oriented:
+		# head/tail orientation-classifier examples (always kept for oriented projects)
+		for b in boxes:
+			if 0 <= bg.box_cls(b) < len(primary_classes):
+				_save_ornt_crops_overwrite(b, primary_classes[bg.box_cls(b)], base, motion_ann_frame, static_ann_frame)
 
 	print(f"Saved and overwrote annotation for {base}")
 	annot_count += 1
@@ -1527,14 +1399,20 @@ class DatasetInspectorTk:
 			if idx is None or idx < 0 or idx >= len(boxes):
 				continue
 			b = boxes[idx]
+			if isinstance(b, dict):
+				b['cls'] = active_primary
+				if hierarchical_mode:
+					b['sec_cls'] = active_secondary
+				continue
 			x1, y1, x2, y2 = b[0], b[1], b[2], b[3]
+			# trailing species/age slots (loaded by AnnotationIndex) are preserved
 			if hierarchical_mode:
 				c1 = b[6] if len(b) > 6 else -1
 				c2 = b[7] if len(b) > 7 else -1
-				boxes[idx] = (x1, y1, x2, y2, active_primary, active_secondary, c1, c2)
+				boxes[idx] = (x1, y1, x2, y2, active_primary, active_secondary, c1, c2) + tuple(b[8:])
 			else:
 				c1 = b[5] if len(b) > 5 else -1
-				boxes[idx] = (x1, y1, x2, y2, active_primary, c1)
+				boxes[idx] = (x1, y1, x2, y2, active_primary, c1) + tuple(b[6:])
 
 	def refresh_secondary_buttons(self):
 		"""Show only the secondaries allowed for the active primary (fast grid/forget)."""
@@ -1568,15 +1446,14 @@ class DatasetInspectorTk:
 		"""
 		global active_primary, active_secondary, show_mode
 		for i in range(len(boxes)-1, -1, -1):
-			bx1, by1, bx2, by2 = boxes[i][0], boxes[i][1], boxes[i][2], boxes[i][3]
-			if bx1 <= x <= bx2 and by1 <= y <= by2:
+			if bg.box_contains(boxes[i], x, y):
 				if i in self.selected_boxes:
 					self.selected_boxes.discard(i)
 				else:
 					self.selected_boxes.add(i)
 					b = boxes[i]
-					active_primary = b[4] if len(b) > 4 else -1
-					active_secondary = b[5] if (hierarchical_mode and len(b) > 5) else -1
+					active_primary = bg.box_cls(b)
+					active_secondary = bg.box_sec(b, hierarchical_mode)
 					if active_primary is not None and 0 <= active_primary < len(primary_classes):
 						show_mode = -1 if active_primary < len(primary_static_classes) else 1
 				self.refresh_secondary_buttons()
@@ -1686,17 +1563,22 @@ class DatasetInspectorTk:
 		ix, iy = int(vx), int(vy)
 		cursor_pos = (ix, iy)
 		if oriented and not grey_mode:
-			self.on_obb_click((vx, vy), bool(event.state & 0x1))
+			self.on_obb_click((vx, vy), bool(event.state & 0x1), bool(event.state & 0x4))
 			return
 		self.drawing = True
 		self.start_canvas_xy = (event.x, event.y)
 		self.last_mouse = (event.x, event.y)
 		drawing = True
 
-	def on_obb_click(self, v, shift_held=False):
-		"""3-click oriented-box draw flow: click1=head, click2=tail, click3=width (commit)."""
-		global boxes
+	def on_obb_click(self, v, shift_held=False, ctrl_held=False):
+		"""3-click oriented-box draw flow: click1=head, click2=tail, click3=width (commit).
+		Ctrl+click on an existing box selects it instead of starting a new head."""
+		global boxes, active_primary, active_secondary
 		v = (max(0, min(video_width - 1, v[0])), max(0, min(video_height - 1, v[1])))
+		if self.obb_stage == 0 and ctrl_held:
+			self._select_box_at(v[0], v[1])
+			self.redraw()
+			return
 		if self.obb_stage == 0:
 			self.obb_head = v
 			self.obb_stage = 1
@@ -1714,12 +1596,20 @@ class DatasetInspectorTk:
 			width = self.obb_width_value
 			if width >= 2:
 				final_head, final_tail = bg.shift_head_tail_sideways(self.obb_head, self.obb_tail, self.obb_shift_amount)
+				# Box-first workflow, as for axis-aligned boxes: a new box is born
+				# unclassified and selected.
+				if active_primary is not None and active_primary >= 0:
+					self.selected_boxes = set()
+				active_primary = -1
+				active_secondary = -1
+				box = {'head': final_head, 'tail': final_tail, 'width': width, 'cls': -1, 'conf': -1}
 				if hierarchical_mode:
-					boxes.append({'head': final_head, 'tail': final_tail, 'width': width,
-								  'cls': active_primary, 'sec_cls': active_secondary, 'conf': -1, 'sec_conf': -1})
-				else:
-					boxes.append({'head': final_head, 'tail': final_tail, 'width': width,
-								  'cls': active_primary, 'conf': -1})
+					box['sec_cls'] = -1
+					box['sec_conf'] = -1
+				boxes.append(box)
+				self.selected_boxes.add(len(boxes) - 1)
+				self.refresh_secondary_buttons()
+				self.update_button_states()
 			self.obb_stage = 0
 			self.obb_head = None
 			self.obb_tail = None
