@@ -2,6 +2,7 @@
 
 
 import os
+import math
 import sys
 import time
 import traceback
@@ -25,7 +26,10 @@ from behaveai_config import (
 	get_species_list, species_folder, load_ethogram_for_species, load_age_classes,
 	resolve_project_dir, load_stream_training_config, stream_label_classes,
 )
-from behaveai_render import load_render_style, draw_labeled_detection
+from behaveai_render import (
+	load_render_style, draw_labeled_detection, adaptive_font_thickness,
+	PENDING_COLOR, PENDING_TEXT, SELECTED_COLOR, UNCERTAIN_COLOR,
+)
 from behaveai_holdout import is_holdout_video
 import behaveai_frame_cache as frame_cache
 
@@ -858,7 +862,16 @@ if YOLO is not None:
 			print("Failed to load age model:", e)
 
 
-def classify_secondary(primary_global_idx, x1, y1, x2, y2, static_img, motion_img, source=None):
+def _crop_for_classifier(crop_src, x1, y1, x2, y2, corners=None):
+	"""The crop a classifier sees: the axis-aligned box, or for an oriented box
+	(corners given) its envelope with everything outside the rotated box blacked
+	out - the same crop the oriented annotation save writes for training."""
+	if corners is not None:
+		return bg.crop_black_masked(crop_src, corners)
+	return crop_src[y1:y2, x1:x2]
+
+
+def classify_secondary(primary_global_idx, x1, y1, x2, y2, static_img, motion_img, source=None, corners=None):
 	"""Run the stream-appropriate secondary classifier on a crop and return
 	(pool_index, confidence), restricted to the secondaries allowed for this
 	primary. Returns (-1, -1.0) when no secondary applies/available.
@@ -887,7 +900,7 @@ def classify_secondary(primary_global_idx, x1, y1, x2, y2, static_img, motion_im
 		crop_src = motion_img
 	if model is None or crop_src is None:
 		return -1, -1.0
-	crop = crop_src[y1:y2, x1:x2]
+	crop = _crop_for_classifier(crop_src, x1, y1, x2, y2, corners)
 	if crop is None or crop.size == 0:
 		return -1, -1.0
 	try:
@@ -917,13 +930,13 @@ def classify_secondary(primary_global_idx, x1, y1, x2, y2, static_img, motion_im
 	return secondary_classes.index(best_name), best_conf
 
 
-def _classify_pooled(model, class_names, x1, y1, x2, y2, crop_src):
+def _classify_pooled(model, class_names, x1, y1, x2, y2, crop_src, corners=None):
 	"""Run a plain (non-hierarchical) crop classifier - used for the species
 	(model 0) and age (model 0.5) classifiers, which have no allowed-subset
 	restriction and no '__none__' sentinel (both are mandatory per box)."""
 	if model is None or crop_src is None or not class_names:
 		return -1, -1.0
-	crop = crop_src[y1:y2, x1:x2]
+	crop = _crop_for_classifier(crop_src, x1, y1, x2, y2, corners)
 	if crop is None or crop.size == 0:
 		return -1, -1.0
 	try:
@@ -949,18 +962,18 @@ def _classify_pooled(model, class_names, x1, y1, x2, y2, crop_src):
 	return class_names.index(best_name), best_conf
 
 
-def classify_species(x1, y1, x2, y2, static_img, motion_img, source):
+def classify_species(x1, y1, x2, y2, static_img, motion_img, source, corners=None):
 	"""Run the species classifier (model 0) on a crop. Pooled (not per-stream);
 	crop is taken from whichever stream the primary detection came from."""
 	crop_src = static_img if source == 'static' else motion_img
-	return _classify_pooled(model_species, species_list, x1, y1, x2, y2, crop_src)
+	return _classify_pooled(model_species, species_list, x1, y1, x2, y2, crop_src, corners)
 
 
-def classify_age(x1, y1, x2, y2, static_img, motion_img, source):
+def classify_age(x1, y1, x2, y2, static_img, motion_img, source, corners=None):
 	"""Run the age classifier (model 0.5) on a crop, restricted to the active
 	species' age classes. Pooled (not per-stream)."""
 	crop_src = static_img if source == 'static' else motion_img
-	return _classify_pooled(model_age, age_classes, x1, y1, x2, y2, crop_src)
+	return _classify_pooled(model_age, age_classes, x1, y1, x2, y2, crop_src, corners)
 
 ornt_static_models = {}
 ornt_motion_models = {}
@@ -1041,70 +1054,30 @@ def _disambiguate_head_tail(crop_img, head, tail, width, primary_class, is_motio
 	return bg.best_head_tail_orientation(crop_img, head, tail, width, lambda img: _orient_conf(model, img))
 
 
-def _attach_secondary_for_auto_annotate(box, primary_class, is_motion):
-	sec_model = None
-	crop_img = None
-	if is_motion:
-		if len(secondary_motion_classes) >= 2:
-			sec_model = secondary_motion_models.get(primary_class)
-			crop_img = motion_image
-		elif len(secondary_static_classes) >= 2:
-			sec_model = secondary_static_models.get(primary_class)
-			crop_img = fr
-	else:
-		if len(secondary_static_classes) >= 2:
-			sec_model = secondary_static_models.get(primary_class)
-			crop_img = fr
-		elif len(secondary_motion_classes) >= 2:
-			sec_model = secondary_motion_models.get(primary_class)
-			crop_img = motion_image if primary_motion_classes[0] != '0' else fr
-
-	secondary_class_idx = -1
-	secondary_conf = -1.0
-	if sec_model is not None and crop_img is not None:
-		corners = bg.corners_from_head_tail_width(box['head'], box['tail'], box['width'])
-		crop = bg.crop_black_masked(crop_img, corners)
-		if crop is not None and crop.size > 0:
-			sec_results = sec_model.predict(crop, verbose=False)
-			if sec_results[0].probs is not None:
-				secondary_class_idx = sec_results[0].probs.top1
-				secondary_conf = sec_results[0].probs.top1conf.item()
-	box['sec_cls'] = secondary_class_idx
-	box['sec_conf'] = secondary_conf
-	return box
-
-
 def _auto_annotate_local_oriented():
+	"""Oriented counterpart of auto_annotate_local: detect OBBs on both streams, merge
+	them with the shared static/motion rule, then attach secondary, species and age
+	from the fork's pooled classifiers, each run on the masked rotated crop."""
 	global boxes
 	all_detections = []
 
-	if primary_static_classes[0] != '0' and model_static is not None:
-		results_static = model_static.predict(fr, conf=primary_conf_thresh, verbose=False)
-		if results_static[0].obb is not None:
-			for obb_box in results_static[0].obb:
-				class_idx = int(obb_box.cls[0])
-				primary_class = primary_static_classes[class_idx]
-				conf = float(obb_box.conf[0])
-				coords = tuple(map(int, obb_box.xyxy[0].tolist()))
-				cx, cy, bw, bh, angle = [float(v) for v in obb_box.xywhr[0]]
-				head, tail, width = bg.head_tail_width_from_xywhr_rad(cx, cy, bw, bh, angle)
-				head, tail, width = _disambiguate_head_tail(fr, head, tail, width, primary_class, is_motion=False)
-				all_detections.append({'coords': coords, 'primary_class': primary_class, 'primary_conf': conf,
-										'source': 'static', 'head': head, 'tail': tail, 'width': width})
-
-	if primary_motion_classes[0] != '0' and model_motion is not None:
-		results_motion = model_motion.predict(motion_image, conf=primary_conf_thresh, verbose=False)
-		if results_motion[0].obb is not None:
-			for obb_box in results_motion[0].obb:
-				class_idx = int(obb_box.cls[0])
-				primary_class = primary_motion_classes[class_idx]
-				conf = float(obb_box.conf[0])
-				coords = tuple(map(int, obb_box.xyxy[0].tolist()))
-				cx, cy, bw, bh, angle = [float(v) for v in obb_box.xywhr[0]]
-				head, tail, width = bg.head_tail_width_from_xywhr_rad(cx, cy, bw, bh, angle)
-				head, tail, width = _disambiguate_head_tail(motion_image, head, tail, width, primary_class, is_motion=True)
-				all_detections.append({'coords': coords, 'primary_class': primary_class, 'primary_conf': conf,
-										'source': 'motion', 'head': head, 'tail': tail, 'width': width})
+	for source, model, img, label_classes in (('static', model_static, fr, static_label_classes),
+											  ('motion', model_motion, motion_image, motion_label_classes)):
+		if not label_classes or model is None or img is None:
+			continue
+		results = model.predict(img, conf=primary_conf_thresh, verbose=False)
+		if results[0].obb is None:
+			continue
+		for obb_box in results[0].obb:
+			primary_class = label_classes[int(obb_box.cls[0])]
+			conf = float(obb_box.conf[0])
+			coords = tuple(map(int, obb_box.xyxy[0].tolist()))
+			cx, cy, bw, bh, angle = [float(v) for v in obb_box.xywhr[0]]
+			head, tail, width = bg.head_tail_width_from_xywhr_rad(cx, cy, bw, bh, angle)
+			head, tail, width = _disambiguate_head_tail(img, head, tail, width, primary_class,
+														is_motion=(source == 'motion'))
+			all_detections.append({'coords': coords, 'primary_class': primary_class, 'primary_conf': conf,
+									'source': source, 'head': head, 'tail': tail, 'width': width})
 
 	# Merge static/motion detections of the same physical object, respecting dominant_source -
 	# shared with BehaveAI_classify_track.py/BehaveAI_live.py (box_geometry.py), matching by the
@@ -1113,29 +1086,31 @@ def _auto_annotate_local_oriented():
 
 	new_boxes = []
 	for det in merged:
-		primary_class = det['primary_class']
 		source = det['source']
-		if source == 'static':
-			cls = primary_static_classes.index(primary_class)
-		else:
-			cls = len(primary_static_classes) + primary_motion_classes.index(primary_class)
+		# global primary index, looked up by name (valid under cross-stream training too)
+		cls = primary_classes.index(det['primary_class'])
+		corners = bg.corners_from_head_tail_width(det['head'], det['tail'], det['width'])
+		x1, y1, x2, y2 = det['coords']
 		box = {'head': det['head'], 'tail': det['tail'], 'width': det['width'], 'cls': cls, 'conf': det['primary_conf']}
 		if hierarchical_mode:
-			box = _attach_secondary_for_auto_annotate(box, primary_class, is_motion=(source == 'motion'))
+			box['sec_cls'], box['sec_conf'] = classify_secondary(
+				cls, x1, y1, x2, y2, fr, motion_image, source=source, corners=corners)
+		(box['sp_cls'], box['sp_conf'],
+		 box['age_cls'], box['age_conf']) = _classify_species_and_age(x1, y1, x2, y2, source, corners)
 		new_boxes.append(box)
 
 	boxes = new_boxes
 
 
 # Auto-annotate: uses model_static / model_motion and per-primary secondary models
-def _classify_species_and_age(x1, y1, x2, y2, source):
+def _classify_species_and_age(x1, y1, x2, y2, source, corners=None):
 	"""Model-assisted species/age suggestion for an auto-detected box: use the
 	trained model 0/0.5 when available, else fall back to the sticky active_species/
 	active_age default (same rationale as classify_secondary falling back to -1)."""
-	species_idx, species_conf = classify_species(x1, y1, x2, y2, fr, motion_image, source)
+	species_idx, species_conf = classify_species(x1, y1, x2, y2, fr, motion_image, source, corners)
 	if species_idx < 0:
 		species_idx, species_conf = active_species, -1.0
-	age_idx, age_conf = classify_age(x1, y1, x2, y2, fr, motion_image, source)
+	age_idx, age_conf = classify_age(x1, y1, x2, y2, fr, motion_image, source, corners)
 	if age_idx < 0:
 		age_idx, age_conf = active_age, -1.0
 	return species_idx, species_conf, age_idx, age_conf
@@ -1207,63 +1182,79 @@ def auto_annotate_local():
 
 
 # draw boxes onto a frame copy
-def _draw_oriented_boxes_on_image(out):
-	for box in boxes:
-		corners = bg.corners_from_head_tail_width(box['head'], box['tail'], box['width'])
-		primary_cls = box['cls']
-		pcol = primary_colors[primary_cls] if (primary_cls is not None and primary_cls < len(primary_colors)) else (255,255,255)
-		conf = box.get('conf', -1)
-
-		if hierarchical_mode:
-			secondary_cls = box.get('sec_cls', -1)
-			sec_conf = box.get('sec_conf', -1)
-			scol = secondary_colors[secondary_cls] if (secondary_cls is not None and secondary_cls != -1 and secondary_cls < len(secondary_colors)) else pcol
-
-			outer_th = max(1, line_thickness + 2)
-			outer_corners = bg.inset_corners(corners, -outer_th)
-			cv2.polylines(out, [np.array(outer_corners, dtype=np.int32)], True, pcol, outer_th, cv2.LINE_AA)
-
-			label = [(f"{primary_classes[primary_cls].upper()}", pcol)]
-			if conf != -1 and conf is not None:
-				try:
-					label[0] = (label[0][0] + f" {conf:.2f}", pcol)
-				except Exception:
-					pass
-
-			if primary_classes[primary_cls] not in ignore_secondary:
-				# Secondary box is nudged outward and drawn a shade thicker than a bare
-				# line_thickness so it isn't visually swallowed by the thicker primary ring.
-				inner_th = max(1, line_thickness + 1)
-				inner_corners = bg.inset_corners(corners, -1)
-				cv2.polylines(out, [np.array(inner_corners, dtype=np.int32)], True, scol, inner_th, cv2.LINE_AA)
-
-				if secondary_cls is not None and secondary_cls != -1 and secondary_cls < len(secondary_classes):
-					label2 = f" {secondary_classes[secondary_cls]}"
-					if sec_conf != -1 and sec_conf is not None:
-						try:
-							label2 = label2 + f" {sec_conf:.2f}"
-						except Exception:
-							pass
-					label.append((label2, scol))
-
-			cv2.circle(out, (int(box['head'][0]), int(box['head'][1])), int(max(3, line_thickness * 2) * 1.5), pcol, -1, cv2.LINE_AA)
-			anchor, angle_deg, align = bg.label_anchor_and_angle(corners, box['head'])
-			bg.draw_rotated_text(out, label, anchor, angle_deg, pcol, align=align, font_scale=font_size, thickness=line_thickness)
+def _draw_oriented_boxes_on_image(out, xf=None, display_scale=1.0, selected_set=None, bounds=None,
+								   line_mult=1.0, font_mult=1.0, is_uncertain=None):
+	"""Oriented counterpart of the box branch of draw_boxes_on_image: rotated outlines and
+	labels drawn in SCREEN space (corners mapped through xf), sized from each animal's
+	native length/width exactly like behaveai_render does for axis-aligned boxes."""
+	xf = xf or (lambda vx, vy: (vx, vy))
+	selected_set = selected_set or ()
+	for bi, box in enumerate(boxes):
+		native = bg.corners_from_head_tail_width(box['head'], box['tail'], box['width'])
+		corners = [xf(*c) for c in native]
+		if bounds is not None and all(x < 0 or y < 0 or x > bounds[0] or y > bounds[1] for x, y in corners):
+			continue
+		head = xf(*box['head'])
+		length = math.hypot(box['head'][0] - box['tail'][0], box['head'][1] - box['tail'][1])
+		font_scale, th = adaptive_font_thickness(render_style, length, box['width'], display_scale,
+												 line_mult, font_mult)
+		primary_cls = box.get('cls')
+		pad = 3
+		if primary_cls is None or primary_cls < 0 or primary_cls >= len(primary_classes):
+			cv2.polylines(out, [np.array(corners, dtype=np.int32)], True, PENDING_COLOR, th, cv2.LINE_AA)
+			anchor, angle_deg, align = bg.label_anchor_and_angle(corners, head)
+			bg.draw_rotated_text(out, [(PENDING_TEXT, PENDING_COLOR)], anchor, angle_deg, PENDING_COLOR,
+								 align=align, font_scale=font_scale, thickness=th)
 		else:
-			label = f"{primary_classes[primary_cls]}"
-			if conf != -1 and conf is not None:
-				try:
-					label = label + f" {conf:.2f}"
-				except Exception:
-					pass
-			bg.draw_oriented_box(out, corners, box['head'], pcol, thickness=line_thickness, label=label, label_color=pcol)
+			pcol = primary_colors[primary_cls] if primary_cls < len(primary_colors) else (255, 255, 255)
+			conf = box.get('conf', -1)
+			text = primary_classes[primary_cls].upper() if hierarchical_mode else primary_classes[primary_cls]
+			if conf is not None and conf != -1:
+				text += f" {conf:.2f}"
+			# species/age lead the single rotated line
+			sa = []
+			sp, ag = box.get('sp_cls', -1), box.get('age_cls', -1)
+			if render_style.show_species and sp is not None and 0 <= sp < len(species_list):
+				sa.append(species_list[sp])
+			if render_style.show_age and ag is not None and 0 <= ag < len(age_classes):
+				sa.append(age_classes[ag])
+			if sa:
+				text = " / ".join(sa) + " | " + text
+			label = [(text, pcol)]
+			sec = box.get('sec_cls', -1) if hierarchical_mode else -1
+			has_secondary = sec is not None and 0 <= sec < len(secondary_classes)
+			if has_secondary:
+				scol = secondary_colors[sec] if sec < len(secondary_colors) else pcol
+				outer = max(1, th + render_style.outer_extra)
+				cv2.polylines(out, [np.array(bg.inset_corners(corners, -outer), dtype=np.int32)], True, pcol, outer, cv2.LINE_AA)
+				cv2.polylines(out, [np.array(corners, dtype=np.int32)], True, scol, th, cv2.LINE_AA)
+				sec_text = f" {secondary_classes[sec]}"
+				sec_conf = box.get('sec_conf', -1)
+				if sec_conf is not None and sec_conf != -1:
+					sec_text += f" {sec_conf:.2f}"
+				label.append((sec_text, scol))
+				pad = outer + 2
+			else:
+				cv2.polylines(out, [np.array(corners, dtype=np.int32)], True, pcol, th, cv2.LINE_AA)
+			cv2.circle(out, (int(head[0]), int(head[1])), int(max(3, th * 2) * 1.5), pcol, -1, cv2.LINE_AA)
+			anchor, angle_deg, align = bg.label_anchor_and_angle(corners, head)
+			bg.draw_rotated_text(out, label, anchor, angle_deg, pcol, align=align, font_scale=font_scale, thickness=th)
+			if is_uncertain is not None and is_uncertain(box):
+				cv2.polylines(out, [np.array(bg.inset_corners(corners, -pad), dtype=np.int32)], True, UNCERTAIN_COLOR, 1, cv2.LINE_AA)
+				pad += 2
+		if bi in selected_set:
+			cv2.polylines(out, [np.array(bg.inset_corners(corners, -pad), dtype=np.int32)], True, SELECTED_COLOR, 1, cv2.LINE_AA)
 
 
-def _draw_temp_obb_preview(out, temp_obb):
+def _draw_temp_obb_preview(out, temp_obb, xf=None):
+	"""Preview of the OBB being drawn (head -> tail -> width), in screen space."""
+	xf = xf or (lambda vx, vy: (vx, vy))
 	stage, head, tail, cursor, width_value, shift_amount = temp_obb
+	th = max(1, line_thickness)
 	if stage == 1 and head is not None and cursor is not None:
-		cv2.line(out, (int(head[0]), int(head[1])), (int(cursor[0]), int(cursor[1])), (255,255,255), max(1, line_thickness))
-		cv2.circle(out, (int(head[0]), int(head[1])), int(max(3, line_thickness * 2) * 1.5), (255,255,255), -1, cv2.LINE_AA)
+		hs, cs = xf(*head), xf(*cursor)
+		cv2.line(out, (int(hs[0]), int(hs[1])), (int(cs[0]), int(cs[1])), (255,255,255), th)
+		cv2.circle(out, (int(hs[0]), int(hs[1])), int(max(3, th * 2) * 1.5), (255,255,255), -1, cv2.LINE_AA)
 		# full-frame crosshair line orthogonal to the current head->cursor (candidate tail) axis,
 		# through the cursor - helps align the tail placement against the rest of the frame,
 		# matching the axis-aligned crosshair shown for square boxes
@@ -1274,12 +1265,12 @@ def _draw_temp_obb_preview(out, temp_obb):
 			perp = (-dy / length, dx / length)
 			clipped = bg.clip_line_to_rect(cursor, perp, video_width, video_height)
 			if clipped is not None:
-				(x1, y1), (x2, y2) = clipped
-				cv2.line(out, (int(x1), int(y1)), (int(x2), int(y2)), (255,255,255), max(1, line_thickness))
+				p1, p2 = xf(*clipped[0]), xf(*clipped[1])
+				cv2.line(out, (int(p1[0]), int(p1[1])), (int(p2[0]), int(p2[1])), (255,255,255), th)
 	elif stage == 2 and head is not None and tail is not None:
 		draw_head, draw_tail = bg.shift_head_tail_sideways(head, tail, shift_amount)
-		corners = bg.corners_from_head_tail_width(draw_head, draw_tail, max(1.0, width_value))
-		bg.draw_oriented_box(out, corners, draw_head, (255,255,255), thickness=max(1, line_thickness))
+		corners = [xf(*c) for c in bg.corners_from_head_tail_width(draw_head, draw_tail, max(1.0, width_value))]
+		bg.draw_oriented_box(out, corners, xf(*draw_head), (255,255,255), thickness=th)
 
 
 def draw_boxes_on_image(base_img, selected_set=None, to_screen=None, bounds=None,
@@ -1358,12 +1349,17 @@ def draw_boxes_on_image(base_img, selected_set=None, to_screen=None, bounds=None
 							 bounds=bounds, **kw)
 
 	if oriented:
-		_draw_oriented_boxes_on_image(out)
+		def _obb_uncertain(box):
+			conf = box.get('conf', -1)
+			return isinstance(conf, (int, float)) and 0 <= conf < UNCERTAIN_CONF
+		_draw_oriented_boxes_on_image(out, xf, display_scale, selected_set, bounds,
+									  line_mult, font_mult, _obb_uncertain)
 		if temp_obb is not None:
-			_draw_temp_obb_preview(out, temp_obb)
+			_draw_temp_obb_preview(out, temp_obb, xf)
 		for gx1, gy1, gx2, gy2 in grey_boxes:
+			(sx1, sy1), (sx2, sy2) = xf(gx1, gy1), xf(gx2, gy2)
 			overlay = out.copy()
-			cv2.rectangle(overlay, (int(gx1), int(gy1)), (int(gx2), int(gy2)), (128,128,128), -1)
+			cv2.rectangle(overlay, (int(sx1), int(sy1)), (int(sx2), int(sy2)), (128,128,128), -1)
 			cv2.addWeighted(overlay, 0.5, out, 0.5, 0, out)
 		return out
 
