@@ -21,7 +21,7 @@ from PIL import Image, ImageTk
 from index_annotations import AnnotationIndex
 import box_geometry as bg
 from behaveai_config import (
-	load_secondary_config, NONE_LABEL,
+	load_secondary_config, NONE_LABEL, resolve_tracking_ratios,
 	get_species_list, species_folder, load_ethogram_for_species, load_age_classes,
 	resolve_project_dir, load_stream_training_config, stream_label_classes,
 )
@@ -247,7 +247,8 @@ try:
 	buttons_per_row = int(config['DEFAULT'].get('buttons_per_row', '8'))
 	# ~ cross_blocking = config['DEFAULT']['cross_blocking'].lower()
 	iou_thresh = float(config['DEFAULT'].get('iou_thresh', '0.95'))
-	centroid_merge_ratio = float(config['DEFAULT'].get('centroid_merge_ratio', '0.7'))
+	# Legacy centroid_merge_thresh (px) is converted (behaveai_config.resolve_tracking_ratios).
+	centroid_merge_ratio = resolve_tracking_ratios(config, project_dir)['centroid_merge_ratio']
 	motion_blocks_static = config['DEFAULT']['motion_blocks_static'].lower()
 	static_blocks_motion = config['DEFAULT']['static_blocks_motion'].lower()
 	save_empty_frames = config['DEFAULT']['save_empty_frames'].lower()

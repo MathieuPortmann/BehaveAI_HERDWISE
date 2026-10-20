@@ -7,7 +7,7 @@ import random
 from ultralytics import YOLO
 import configparser
 from behaveai_config import (
-	load_secondary_config, NONE_LABEL,
+	load_secondary_config, NONE_LABEL, resolve_tracking_ratios,
 	get_species_list, species_folder, load_ethogram_for_species, load_age_classes,
 	resolve_project_dirs, parse_train_overrides,
 	load_stream_training_config, stream_label_classes,
@@ -587,8 +587,10 @@ try:
 	centroid_merge_thresh = float(config['DEFAULT'].get('centroid_merge_thresh', '50'))
 	# tracking thresholds are ratios of each track/detection's own estimated body scale
 	# (box_geometry.detection_scale), not absolute pixels - see kalman_tracker.py
-	match_distance_ratio = float(config['DEFAULT'].get('match_distance_ratio', '2.5'))
-	centroid_merge_ratio = float(config['DEFAULT'].get('centroid_merge_ratio', '0.7'))
+	# Legacy pixel keys are converted (behaveai_config.resolve_tracking_ratios).
+	_tracking_ratios = resolve_tracking_ratios(config, project_dir)
+	match_distance_ratio = _tracking_ratios['match_distance_ratio']
+	centroid_merge_ratio = _tracking_ratios['centroid_merge_ratio']
 	iou_thresh = float(config['DEFAULT'].get('iou_thresh', '0.95'))
 	merge_aware = config['DEFAULT'].get('merge_aware', 'true').lower() == 'true'
 	line_thickness = int(config['DEFAULT'].get('line_thickness', '1'))
@@ -602,9 +604,9 @@ try:
 	frame_skip = int(config['DEFAULT'].get('frame_skip', '0'))
 	ab_analysis_duration_s = float(config['DEFAULT'].get('ab_analysis_duration_s', '0'))
 
-	process_noise_pos_ratio = float(config['kalman'].get('process_noise_pos_ratio', '0.05'))
-	process_noise_vel_ratio = float(config['kalman'].get('process_noise_vel_ratio', '0.1'))
-	measurement_noise_ratio = float(config['kalman'].get('measurement_noise_ratio', '0.1'))
+	process_noise_pos_ratio = _tracking_ratios['process_noise_pos_ratio']
+	process_noise_vel_ratio = _tracking_ratios['process_noise_vel_ratio']
+	measurement_noise_ratio = _tracking_ratios['measurement_noise_ratio']
 	motion_threshold = -1 * int(config['DEFAULT'].get('motion_threshold', '0'))
 
 	oriented = config['DEFAULT'].get('box_shape', 'boxes').lower() == 'oriented'

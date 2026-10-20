@@ -467,3 +467,131 @@ def parse_train_overrides(raw, label, problems=None):
     if out:
         print(f"{label}: {out}")
     return out or None
+
+
+# Tracking/merge thresholds since v1.4.0 are ratios of each object's own body scale
+# (box_geometry.detection_scale); these are upstream's defaults for a project that
+# sets neither the ratio keys nor the legacy pixel keys.
+TRACKING_RATIO_DEFAULTS = {
+    'match_distance_ratio': 2.5,
+    'centroid_merge_ratio': 0.7,
+    'process_noise_pos_ratio': 0.05,
+    'process_noise_vel_ratio': 0.1,
+    'measurement_noise_ratio': 0.1,
+}
+# ratio key -> legacy absolute-pixel key it replaces ([DEFAULT] section)
+_LEGACY_PX_KEYS = {
+    'match_distance_ratio': 'match_distance_thresh',
+    'centroid_merge_ratio': 'centroid_merge_thresh',
+}
+# ratio key -> legacy [kalman] key (absolute noise variances, not convertible)
+_LEGACY_NOISE_KEYS = {
+    'process_noise_pos_ratio': 'process_noise_pos',
+    'process_noise_vel_ratio': 'process_noise_vel',
+    'measurement_noise_ratio': 'measurement_noise',
+}
+
+
+def median_annotated_body_scale(project_dir, max_files=300):
+    """Median body scale, in pixels, of the primary boxes annotated in a project.
+
+    Body scale is 0.5 * (width + height), the same measure detection_scale() uses
+    for axis-aligned boxes, so a pixel threshold divided by it gives the ratio the
+    tracker compares against. Labels are normalised, so each one is scaled by its
+    own image's size (read from the image header only). Oriented labels (8 coords)
+    use their corners' axis-aligned extent. Returns None when nothing is annotated.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    scales = []
+    files = 0
+    for tree in ('annot_static', 'annot_motion'):
+        labels_root = os.path.join(project_dir, tree, 'labels')
+        if not os.path.isdir(labels_root):
+            continue
+        for split in sorted(os.listdir(labels_root)):
+            label_dir = os.path.join(labels_root, split)
+            image_dir = os.path.join(project_dir, tree, 'images', split)
+            if not os.path.isdir(label_dir):
+                continue
+            for name in sorted(os.listdir(label_dir)):
+                if not name.endswith('.txt') or files >= max_files:
+                    continue
+                stem = os.path.splitext(name)[0]
+                image_path = next((os.path.join(image_dir, stem + ext)
+                                   for ext in ('.jpg', '.jpeg', '.png')
+                                   if os.path.exists(os.path.join(image_dir, stem + ext))), None)
+                if image_path is None:
+                    continue
+                try:
+                    with Image.open(image_path) as im:
+                        w, h = im.size
+                    with open(os.path.join(label_dir, name)) as f:
+                        lines = f.read().split('\n')
+                except OSError:
+                    continue
+                files += 1
+                for line in lines:
+                    parts = line.split()
+                    if len(parts) == 5:
+                        bw, bh = float(parts[3]), float(parts[4])
+                    elif len(parts) >= 9:
+                        xs = [float(v) for v in parts[1:9:2]]
+                        ys = [float(v) for v in parts[2:9:2]]
+                        bw, bh = max(xs) - min(xs), max(ys) - min(ys)
+                    else:
+                        continue
+                    scale = 0.5 * (bw * w + bh * h)
+                    if scale > 0:
+                        scales.append(scale)
+    if not scales:
+        return None
+    scales.sort()
+    mid = len(scales) // 2
+    return scales[mid] if len(scales) % 2 else 0.5 * (scales[mid - 1] + scales[mid])
+
+
+def resolve_tracking_ratios(config, project_dir, log=print):
+    """Tracking/merge parameters as body-scale ratios, honouring legacy INIs.
+
+    v1.4.0 replaced the absolute-pixel keys (match_distance_thresh,
+    centroid_merge_thresh, [kalman] process_noise_pos/vel, measurement_noise) with
+    ratios of each object's own size. A ratio key present in the INI always wins.
+    Otherwise a legacy pixel threshold is converted once, by dividing it by the
+    median annotated body scale of this project, so an existing project keeps its
+    tuned behaviour instead of silently falling back to upstream's defaults. The
+    legacy noise values are variances in pixels and have no faithful ratio
+    equivalent: they are reported and the ratio defaults are used.
+
+    Returns {ratio_key: float} for every key in TRACKING_RATIO_DEFAULTS.
+    """
+    d = config['DEFAULT']
+    kalman = config['kalman'] if config.has_section('kalman') else {}
+    out = {}
+    scale = None
+    for key, default in TRACKING_RATIO_DEFAULTS.items():
+        section = d if key in _LEGACY_PX_KEYS else kalman
+        if key in section:
+            out[key] = float(section[key])
+            continue
+        legacy = _LEGACY_PX_KEYS.get(key)
+        if legacy and legacy in d:
+            if scale is None:
+                scale = median_annotated_body_scale(project_dir) or 0.0
+            px = float(d[legacy])
+            if scale > 0:
+                out[key] = px / scale
+                log(f"[tracking] {legacy} = {px:g} px converted to {key} = {out[key]:.3f} "
+                    f"(median annotated body size {scale:.1f} px). Write {key} into the "
+                    f"INI to fix this value.")
+                continue
+            log(f"[tracking] {legacy} = {px:g} px could not be converted (no annotated "
+                f"boxes found); using {key} = {default}.")
+        noise_legacy = _LEGACY_NOISE_KEYS.get(key)
+        if noise_legacy and noise_legacy in kalman:
+            log(f"[tracking] [kalman] {noise_legacy} is an absolute variance with no ratio "
+                f"equivalent; using {key} = {default}.")
+        out[key] = default
+    return out
