@@ -215,15 +215,20 @@ def _start_stream_verdicts(md, det):
 
 
 class _DetResultsForTracker:
-	def __init__(self, xywh, xyxy, conf, cls):
+	def __init__(self, xywh, xyxy, conf, cls, xywhr=None):
 		self.xywh, self.xyxy, self.conf, self.cls = xywh, xyxy, conf, cls
+		# Oriented boxes: Ultralytics' trackers switch to rotated IoU (probiou) and an
+		# angle-carrying track state as soon as the input exposes .xywhr.
+		if xywhr is not None:
+			self.xywhr = xywhr
 
 	def __len__(self):
 		return len(self.conf)
 
 	def __getitem__(self, mask):
+		xywhr = self.xywhr[mask] if hasattr(self, 'xywhr') else None
 		return _DetResultsForTracker(self.xywh[mask], self.xyxy[mask],
-									 self.conf[mask], self.cls[mask])
+									 self.conf[mask], self.cls[mask], xywhr)
 
 
 def bot_track_update(bot_tracker, processed_detections, frame):
@@ -236,7 +241,9 @@ def bot_track_update(bot_tracker, processed_detections, frame):
 	6, so each track row maps to the exact detection that produced it -- letting
 	the caller re-attach class/secondary metadata. Column 7 (`idx`) is NOT used:
 	the tracker resets it relative to its internal high/low-score subsets.
-	Output row layout: [x1, y1, x2, y2, track_id, score, cls, idx].
+	Output row layout: [x1, y1, x2, y2, track_id, score, cls, idx], or for oriented
+	detections (all carrying head/tail/width) [x, y, w, h, angle, track_id, score, cls,
+	idx] - the trackers then match on rotated IoU.
 	"""
 	n = len(processed_detections)
 	if n == 0:
@@ -252,8 +259,18 @@ def bot_track_update(bot_tracker, processed_detections, frame):
 	xywh[:, 3] = xyxy[:, 3] - xyxy[:, 1]
 	conf = np.array([float(d.get('primary_conf', 0.0)) for d in processed_detections], dtype=np.float32)
 	cls = np.arange(n, dtype=np.float32)
-	tracks = bot_tracker.update(_DetResultsForTracker(xywh, xyxy, conf, cls), img=frame)
-	return {int(round(row[6])): int(row[4]) for row in tracks}
+	xywhr = None
+	if all(d.get('head') is not None for d in processed_detections):
+		# centre on the head-tail axis, w = body length, h = body width, r = axis angle
+		xywhr = np.array([[(d['head'][0] + d['tail'][0]) / 2.0, (d['head'][1] + d['tail'][1]) / 2.0,
+						   float(np.hypot(d['head'][0] - d['tail'][0], d['head'][1] - d['tail'][1])),
+						   float(d['width']),
+						   float(np.arctan2(d['head'][1] - d['tail'][1], d['head'][0] - d['tail'][0]))]
+						  for d in processed_detections], dtype=np.float32)
+	tracks = bot_tracker.update(_DetResultsForTracker(xywh, xyxy, conf, cls, xywhr), img=frame)
+	# track_id/cls sit one column further right when the rows carry an angle
+	off = 1 if xywhr is not None else 0
+	return {int(round(row[6 + off])): int(row[4 + off]) for row in tracks}
 # --------------------------------------------------------------------
 
 
@@ -560,6 +577,15 @@ try:
 	sahi_postprocess_match_threshold = float(config['DEFAULT'].get('sahi_postprocess_match_threshold', '0.5'))
 	sahi_perform_standard_pred = config['DEFAULT'].get('sahi_perform_standard_pred', 'false').lower() == 'true'
 	sahi_min_dim_factor = float(config['DEFAULT'].get('sahi_min_dim_factor', '1.5'))
+
+	# SAHI slicing and BehaveAI_tiling.py work on axis-aligned boxes only; a tiled
+	# oriented model would be trained on wrong labels, so refuse rather than guess -
+	# before the *_tiled redirect below, so training and inference both stay whole-frame.
+	if (config['DEFAULT'].get('box_shape', 'boxes').lower() == 'oriented'
+			and (sahi_enabled_static or sahi_enabled_motion)):
+		print("SAHI sliced inference is not supported with box_shape = oriented; "
+			  "using whole-frame detection (sahi_enabled_static/motion ignored).")
+		sahi_enabled_static = sahi_enabled_motion = False
 
 	# SAHI mode is a coherent train+infer switch: when a stream is tiled, its
 	# detector is retrained on the sliced dataset AND inference loads that tiled
@@ -1560,7 +1586,13 @@ if __name__ == '__main__':
 					# detection, unlike the optional/hierarchical-only secondary).
 					x1, y1, x2, y2 = coords
 					crop_img_sa = frame if source == 'static' else motion_image
-					crop_sa = crop_img_sa[y1:y2, x1:x2] if crop_img_sa is not None else None
+					if crop_img_sa is None:
+						crop_sa = None
+					elif oriented and det.get('head') is not None:
+						crop_sa = bg.crop_black_masked(
+							crop_img_sa, bg.corners_from_head_tail_width(det['head'], det['tail'], det['width']))
+					else:
+						crop_sa = crop_img_sa[y1:y2, x1:x2]
 					species_class, species_conf = _classify_pooled(model_species, species_list, crop_sa)
 					age_class, age_conf = _classify_pooled(model_age, age_classes, crop_sa)
 					det['species_class'] = species_class
@@ -1713,6 +1745,8 @@ if __name__ == '__main__':
 					secondary_cls = ''      # reset per detection to avoid leaking the previous box's secondary
 					if oriented and det.get('head') is not None:
 						corners = bg.corners_from_head_tail_width(det['head'], det['tail'], det['width'])
+						# rotated labels are a single line, so species/age leads it
+						_sa_prefix = (" / ".join(top_lines) + " | ") if top_lines else ""
 						if hierarchical_mode:
 							if sm_class != '' and sm_class != primary_cls:
 								secondary_cls = sm_class
@@ -1723,7 +1757,7 @@ if __name__ == '__main__':
 							# Primary-only label when this primary forbids secondaries OR the
 							# secondary was rejected (below threshold) -> secondary_cls stayed ''.
 							if primary_cls in ignore_secondary or secondary_cls == '':
-								label = f"{tid} {primary_cls.upper()}"
+								label = f"{_sa_prefix}{tid} {primary_cls.upper()}"
 								bg.draw_oriented_box(frame, corners, det['head'], primary_col, thickness=line_thickness, label=label, label_color=primary_col)
 							else:
 								outer_th = line_thickness + 2
@@ -1733,10 +1767,10 @@ if __name__ == '__main__':
 								# line_thickness so it isn't visually swallowed by the thicker primary ring.
 								inner_th = line_thickness + 1
 								inner_corners = bg.inset_corners(corners, -1)
-								label = [(f"{tid} {primary_cls.upper()} ", primary_col), (secondary_cls, secondary_col)]
+								label = [(f"{_sa_prefix}{tid} {primary_cls.upper()} ", primary_col), (secondary_cls, secondary_col)]
 								bg.draw_oriented_box(frame, inner_corners, det['head'], secondary_col, thickness=inner_th, label=label)
 						else:
-							label = f"{tid} {primary_cls}"
+							label = f"{_sa_prefix}{tid} {primary_cls}"
 							bg.draw_oriented_box(frame, corners, det['head'], primary_col, thickness=line_thickness, label=label, label_color=primary_col)
 					else:
 						if hierarchical_mode:
