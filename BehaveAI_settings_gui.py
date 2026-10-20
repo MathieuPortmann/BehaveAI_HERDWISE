@@ -25,7 +25,7 @@ from behaveai_config import (
 	parse_secondary_map, format_secondary_map, load_secondary_config,
 	species_key, get_species_list, load_ethogram_for_species, load_age_classes,
 	parse_train_overrides, DEFAULT_SPECIES,
-	stream_label_classes,
+	stream_label_classes, resolve_tracking_ratios,
 )
 
 INI_DEFAULT_PATH = os.path.join(os.getcwd(), 'BehaveAI_settings.ini')
@@ -1776,8 +1776,9 @@ class SettingsEditorApp(tk.Tk):
 
 		# Detection-merge params (merge static+motion detections BEFORE tracking).
 		# Relevant for every tracker, so always shown.
-		self.centroid_merge_var = tk.IntVar(value=50)
-		_track_spin('Centroid merge thresh', 'centroid_merge_thresh', self.centroid_merge_var, 1, 10000)
+		self.centroid_merge_var = tk.DoubleVar(value=0.7)
+		_track_spin('Centroid merge ratio (x avg body length)', 'centroid_merge_ratio', self.centroid_merge_var,
+					0.05, 10.0, 0.05, width=6)
 		self.iou_var = tk.DoubleVar(value=0.5)
 		_track_spin('IOU thresh (overlap required to merge)', 'iou_thresh', self.iou_var, 0.0, 1.0, 0.01, width=6)
 
@@ -1828,22 +1829,23 @@ class SettingsEditorApp(tk.Tk):
 						command=self._set_dirty, **kw).grid(row=kfk, column=1, sticky='w', padx=8); kfk += 1
 			help_line(kf, key).grid(row=kfk, column=0, columnspan=2, sticky='w', padx=24, pady=(0, 4)); kfk += 1
 		ttk.Label(kf, text='Kalman tracker (legacy)', style='Section.TLabel').grid(row=kfk, column=0, sticky='w', padx=8, pady=(4, 0)); kfk += 1
-		self.match_distance_var = tk.IntVar(value=200)
-		_kf_spin('Match distance thresh', 'match_distance_thresh', self.match_distance_var, 1, 10000)
+		self.match_distance_var = tk.DoubleVar(value=2.5)
+		_kf_spin('Match distance ratio (x body length)', 'match_distance_ratio', self.match_distance_var,
+				 0.1, 20.0, 0.1, width=6)
 		self.delete_after_var = tk.IntVar(value=10)
 		_kf_spin('Delete after missed', 'delete_after_missed', self.delete_after_var, 1, 10000)
-		help_label(kf, 'Process noise position', 'kalman_process_noise_pos').grid(row=kfk, column=0, sticky='w', padx=8, pady=(6, 0))
-		self.kalman_pos_var = tk.DoubleVar(value=0.01)
+		help_label(kf, 'Process noise position ratio', 'process_noise_pos_ratio').grid(row=kfk, column=0, sticky='w', padx=8, pady=(6, 0))
+		self.kalman_pos_var = tk.DoubleVar(value=0.05)
 		ttk.Entry(kf, textvariable=self.kalman_pos_var, width=10).grid(row=kfk, column=1, sticky='w', padx=8); kfk += 1
-		help_line(kf, 'kalman_process_noise_pos').grid(row=kfk, column=0, columnspan=2, sticky='w', padx=24, pady=(0, 4)); kfk += 1
-		help_label(kf, 'Process noise velocity', 'kalman_process_noise_vel').grid(row=kfk, column=0, sticky='w', padx=8, pady=(6, 0))
-		self.kalman_vel_var = tk.DoubleVar(value=0.01)
+		help_line(kf, 'process_noise_pos_ratio').grid(row=kfk, column=0, columnspan=2, sticky='w', padx=24, pady=(0, 4)); kfk += 1
+		help_label(kf, 'Process noise velocity ratio', 'process_noise_vel_ratio').grid(row=kfk, column=0, sticky='w', padx=8, pady=(6, 0))
+		self.kalman_vel_var = tk.DoubleVar(value=0.1)
 		ttk.Entry(kf, textvariable=self.kalman_vel_var, width=10).grid(row=kfk, column=1, sticky='w', padx=8); kfk += 1
-		help_line(kf, 'kalman_process_noise_vel').grid(row=kfk, column=0, columnspan=2, sticky='w', padx=24, pady=(0, 4)); kfk += 1
-		help_label(kf, 'Measurement noise', 'kalman_measurement_noise').grid(row=kfk, column=0, sticky='w', padx=8, pady=(6, 0))
-		self.kalman_meas_var = tk.DoubleVar(value=0.2)
+		help_line(kf, 'process_noise_vel_ratio').grid(row=kfk, column=0, columnspan=2, sticky='w', padx=24, pady=(0, 4)); kfk += 1
+		help_label(kf, 'Measurement noise ratio', 'measurement_noise_ratio').grid(row=kfk, column=0, sticky='w', padx=8, pady=(6, 0))
+		self.kalman_meas_var = tk.DoubleVar(value=0.1)
 		ttk.Entry(kf, textvariable=self.kalman_meas_var, width=10).grid(row=kfk, column=1, sticky='w', padx=8); kfk += 1
-		help_line(kf, 'kalman_measurement_noise').grid(row=kfk, column=0, columnspan=2, sticky='w', padx=24, pady=(0, 4)); kfk += 1
+		help_line(kf, 'measurement_noise_ratio').grid(row=kfk, column=0, columnspan=2, sticky='w', padx=24, pady=(0, 4)); kfk += 1
 
 		# Show only the parameter frame that matches the selected tracker.
 		def _update_tracker_rows(*_):
@@ -2516,9 +2518,12 @@ class SettingsEditorApp(tk.Tk):
 		self.tracker_buffer_var.set(int(d.get('tracker_track_buffer', fallback='30')))
 		self.tracker_match_var.set(float(d.get('tracker_match_thresh', fallback='0.8')))
 		self.tracker_gmc_var.set(d.get('tracker_gmc_method', fallback='sparseOptFlow'))
-		self.match_distance_var.set(int(d.get('match_distance_thresh', fallback='200')))
-		self.delete_after_var.set(int(d.get('delete_after_missed', fallback='5')))
-		self.centroid_merge_var.set(int(d.get('centroid_merge_thresh', fallback='50')))
+		# Ratios of body size since v1.4.0; a legacy pixel key is shown converted (and is
+		# replaced by the ratio key on the next save).
+		_ratios = resolve_tracking_ratios(self.cfg, self.project_dir)
+		self.match_distance_var.set(round(_ratios['match_distance_ratio'], 3))
+		self.delete_after_var.set(int(float(d.get('delete_after_missed', fallback='5'))))
+		self.centroid_merge_var.set(round(_ratios['centroid_merge_ratio'], 3))
 		self.iou_var.set(float(d.get('iou_thresh', fallback='0.4')))
 		self.merge_aware_var.set(self._str_to_bool(d.get('merge_aware', fallback='true')))
 
@@ -2622,15 +2627,9 @@ class SettingsEditorApp(tk.Tk):
 			self.metric_display_vars[_mkey].set(
 				self._str_to_bool(d.get(_mkey, fallback=str(_mdefault).lower())))
 
-		if 'kalman' in self.cfg:
-			ksec = self.cfg['kalman']
-			self.kalman_pos_var.set(float(ksec.get('process_noise_pos_ratio', fallback='0.05')))
-			self.kalman_vel_var.set(float(ksec.get('process_noise_vel_ratio', fallback='0.1')))
-			self.kalman_meas_var.set(float(ksec.get('measurement_noise_ratio', fallback='0.1')))
-		else:
-			self.kalman_pos_var.set(0.05)
-			self.kalman_vel_var.set(0.1)
-			self.kalman_meas_var.set(0.1)
+		self.kalman_pos_var.set(_ratios['process_noise_pos_ratio'])
+		self.kalman_vel_var.set(_ratios['process_noise_vel_ratio'])
+		self.kalman_meas_var.set(_ratios['measurement_noise_ratio'])
 
 		self.aug_global_prob_var.set(float(d.get('aug_global_probability', fallback='0')))
 		self.aug_target_classes_var.set(d.get('aug_target_classes', fallback=''))
@@ -3231,7 +3230,7 @@ class SettingsEditorApp(tk.Tk):
 		new_default['tracker_track_buffer'] = str(self.tracker_buffer_var.get())
 		new_default['tracker_match_thresh'] = str(self.tracker_match_var.get())
 		new_default['tracker_gmc_method'] = self.tracker_gmc_var.get()
-		new_default['match_distance_thresh'] = str(self.match_distance_var.get())
+		new_default['match_distance_ratio'] = str(self.match_distance_var.get())
 		new_default['delete_after_missed'] = str(self.delete_after_var.get())
 		new_default['centroid_merge_ratio'] = str(self.centroid_merge_var.get())
 		new_default['iou_thresh'] = str(self.iou_var.get())
@@ -3335,6 +3334,9 @@ class SettingsEditorApp(tk.Tk):
 		k['process_noise_pos_ratio'] = str(self.kalman_pos_var.get())
 		k['process_noise_vel_ratio'] = str(self.kalman_vel_var.get())
 		k['measurement_noise_ratio'] = str(self.kalman_meas_var.get())
+		# legacy absolute variances are superseded by the ratio keys above
+		for _legacy in ('process_noise_pos', 'process_noise_vel', 'measurement_noise'):
+			k.pop(_legacy, None)
 		
 		path_error = self._validate_paths()
 		if path_error:

@@ -663,11 +663,13 @@ PARAM_HELP = {
         "influence": "sparseOptFlow is a good default; 'none' disables compensation (worse on "
                      "moving-drone footage). Ignored by bytetrack/kalman.",
     },
-    "match_distance_thresh": {
-        "short": "Max pixel distance to link a detection to an existing track.",
-        "what": "Association gate between a new detection and a tracked object.",
+    "match_distance_ratio": {
+        "short": "Max distance to link a detection to a track, in body lengths (Kalman).",
+        "what": "Association gate between a new detection and a tracked object, as a multiple of "
+                "that object's own size (so near and far animals get proportional gates). A legacy "
+                "match_distance_thresh in pixels is converted using the median annotated body size.",
         "influence": "Too small drops fast movers (ID switches); too large links unrelated subjects. "
-                     "Scale with resolution and subject speed.",
+                     "Independent of video resolution.",
     },
     "delete_after_missed": {
         "short": "Consecutive missed frames before a track is dropped.",
@@ -675,9 +677,11 @@ PARAM_HELP = {
         "influence": "Higher tolerates occlusions but risks stale ghost tracks; lower deletes "
                      "quickly but fragments identities.",
     },
-    "centroid_merge_thresh": {
-        "short": "Max centroid distance to merge a static + motion detection.",
-        "what": "Distance under which the two streams' detections are fused into one object.",
+    "centroid_merge_ratio": {
+        "short": "Max centroid distance to merge a static + motion detection, in body lengths.",
+        "what": "Distance (as a multiple of the two detections' average size) under which the two "
+                "streams' detections are fused into one object. A legacy centroid_merge_thresh in "
+                "pixels is converted using the median annotated body size.",
         "influence": "Too large merges distinct neighbours; too small leaves duplicate boxes.",
     },
     "iou_thresh": {
@@ -686,19 +690,19 @@ PARAM_HELP = {
         "influence": "Higher only merges near-identical boxes; lower merges loosely overlapping "
                      "ones (risking over-merging).",
     },
-    "kalman_process_noise_pos": {
-        "short": "Assumed positional uncertainty injected per frame (Kalman).",
+    "process_noise_pos_ratio": {
+        "short": "Positional uncertainty per frame, as a fraction of body length (Kalman).",
         "what": "Process noise on position in the tracking filter.",
         "influence": "Higher lets tracks react faster to sudden moves but jitter more; lower gives "
                      "smoother but laggier tracks.",
     },
-    "kalman_process_noise_vel": {
-        "short": "Assumed velocity uncertainty injected per frame (Kalman).",
+    "process_noise_vel_ratio": {
+        "short": "Velocity uncertainty per frame, as a fraction of body length (Kalman).",
         "what": "Process noise on velocity in the tracking filter.",
         "influence": "Higher adapts quickly to acceleration changes; lower assumes steadier motion.",
     },
-    "kalman_measurement_noise": {
-        "short": "Assumed noise in each measured centroid (Kalman).",
+    "measurement_noise_ratio": {
+        "short": "Noise in each measured centroid, as a fraction of body length (Kalman).",
         "what": "How much the filter trusts raw detections vs. its prediction.",
         "influence": "Higher = smoother, prediction-led tracks; lower = follows detections closely "
                      "(more jitter).",
