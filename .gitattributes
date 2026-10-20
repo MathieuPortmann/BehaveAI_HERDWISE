@@ -1,0 +1,13 @@
+# Normalise line endings in the repository. Both this fork and upstream once
+# converted CRLF->LF independently, which turned every line of the touched
+# files into a merge conflict; pinning the endings here prevents a repeat.
+* text=auto
+*.py text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.ini text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.jpg binary
+*.pt binary
