@@ -361,3 +361,23 @@ if __name__ == '__main__':
                 print(f"  FAIL  {name}: {e}")
     print(f"\n{'all tests passed' if not fails else f'{fails} test(s) failed'}")
     sys.exit(1 if fails else 0)
+
+
+def test_last_kept_frame_is_the_requested_one_with_frame_skip(tmp_path):
+    # Each frame carries its own index as its grey level, so the static image
+    # returned for fnum tells which source frame it really is. With frame_skip=2
+    # the window used to start one sample too early and return fnum - 2.
+    path = str(tmp_path / 'index.avi')
+    w, h = 64, 48
+    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*'MJPG'), 30.0, (w, h))
+    assert writer.isOpened(), "no MJPG encoder available"
+    for i in range(60):
+        writer.write(np.full((h, w, 3), i * 4, np.uint8))
+    writer.release()
+    for skip in (0, 2):
+        p = _params(frame_skip=skip)
+        fnum = 50
+        data = fc.compute_frame_data(path, fnum, p)
+        assert data is not None
+        level = float(np.median(data['fr']))
+        assert abs(level - fnum * 4) <= 3, (skip, level)

@@ -151,7 +151,13 @@ def compute_frame_data(vpath, fnum, p):
         vid_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         vid_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-        start_frame = fnum - p.frame_window + 1
+        # Sample every `step` frames so the LAST kept frame is exactly fnum - the
+        # same base_N/step math as Regenerate_annotations.py and the inspector
+        # (upstream v1.4.0 fix). Starting at fnum - frame_window + 1 put the last
+        # kept frame frame_skip frames early whenever frame_skip > 0, so the image
+        # shown and saved for fnum was really fnum - frame_skip.
+        step = p.frame_skip + 1
+        start_frame = fnum - (p.buf_len - 1) * step
         if start_frame < 0:
             return None
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
@@ -163,7 +169,7 @@ def compute_frame_data(vpath, fnum, p):
         diffs = None
         frame_count = 0
 
-        for i in range(p.frame_window):
+        for i in range((p.buf_len - 1) * step + 1):
             ret, raw_frame = cap.read()
             if not ret:
                 break

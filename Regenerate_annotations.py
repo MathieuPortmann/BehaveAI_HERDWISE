@@ -322,95 +322,56 @@ def read_boxes_with_class(label_path, cls_offset, img_w, img_h, oriented):
 	return boxes
 
 
-def find_matching_crop(class_dir, video_label, frame_num, x1, y1, tol=3):
-	"""Find an existing secondary-crop file for this box under class_dir/<secondary_class>/,
-	matched by its embedded x1,y1 (tolerant of the odd 1px rounding difference that can occur
-	reconstructing pixel coords from a label file's normalized floats, vs. the raw ints used at
-	annotation-save time). Returns (secondary_class_name, path), or (None, None) if no match -
-	which just means this box was never assigned a secondary class (or hierarchical mode was off
-	when it was annotated)."""
-	pattern = os.path.join(class_dir, '*', f"{video_label}_{frame_num}_*_*.jpg")
-	best, best_dist = None, None
-	for path in glob.glob(pattern):
-		stem = os.path.splitext(os.path.basename(path))[0]
-		parts = stem.split('_')
-		try:
-			fy1, fx1 = int(parts[-1]), int(parts[-2])
-		except ValueError:
-			continue
-		dist = abs(fx1 - x1) + abs(fy1 - y1)
-		if dist <= tol and (best_dist is None or dist < best_dist):
-			best_dist = dist
-			best = (os.path.basename(os.path.dirname(path)), path)
-	return best if best else (None, None)
-
-
 def regenerate_crops_for_frame(video_label, frame_num, img_w, img_h, static_label_path, motion_label_path,
 								static_final, motion_final, params):
-	"""Regenerate the secondary-classifier crop datasets (annot_static_crop/annot_motion_crop) and,
-	for oriented projects, the head/tail orientation datasets (annot_static_ornt/annot_motion_ornt),
-	so they stay in lockstep with the regenerated primary images. A box's secondary-class
-	assignment isn't stored in the primary label file, so it's recovered by matching the box's
-	regenerated pixel position against whichever existing crop file it corresponds to on disk -
-	only crops that already exist get overwritten; none are newly created here."""
-	oriented = params['oriented']
+	"""For oriented projects, regenerate the head/tail orientation datasets
+	(annot_static_ornt/annot_motion_ornt) so they stay in lockstep with the regenerated
+	primary images. Only crops that already exist get overwritten; none are created.
+
+	Secondary crops are not touched here: in this fork they live in the pooled layout
+	annot_<stream>_crop/<secondary>/, which --recrop rebuilds from the labels (upstream's
+	per-primary layout annot_<stream>_crop/<primary>/<secondary>/ does not exist)."""
+	if not params['oriented']:
+		return
 	static_classes = params['primary_static_classes']
 	motion_classes = params['primary_motion_classes']
 	primary_classes = static_classes + motion_classes
 
-	boxes = read_boxes_with_class(static_label_path, 0, img_w, img_h, oriented)
-	boxes += read_boxes_with_class(motion_label_path, len(static_classes), img_w, img_h, oriented)
+	boxes = read_boxes_with_class(static_label_path, 0, img_w, img_h, True)
+	# Under primary cross-stream training both trees already use the global index space.
+	motion_offset = 0 if params.get('primary_both_streams') else len(static_classes)
+	boxes += read_boxes_with_class(motion_label_path, motion_offset, img_w, img_h, True)
 
+	seen = set()
 	for box in boxes:
 		if box['cls'] >= len(primary_classes):
 			continue
 		primary_class_name = primary_classes[box['cls']]
+		corners = box['corners']
+		# a box present in both trees (cross-stream training) is regenerated once
+		key = (box['cls'], tuple(map(tuple, np.round(np.array(corners), 1))))
+		if key in seen:
+			continue
+		seen.add(key)
 
-		if oriented:
-			corners = box['corners']
-			x1, y1, _, _ = bg.axis_aligned_bounds(corners)
-		else:
-			x1, y1, x2, y2 = box['coords']
-
-		# --- secondary hierarchical crops ---
-		for crop_root, ann_frame in (('annot_static_crop', static_final), ('annot_motion_crop', motion_final)):
+		head, tail, width = bg.head_tail_width_from_corners(corners)
+		for ornt_root, ann_frame in (('annot_static_ornt', static_final), ('annot_motion_ornt', motion_final)):
 			if ann_frame is None:
 				continue
-			class_dir = os.path.join(crop_root, primary_class_name)
-			if not os.path.isdir(class_dir):
+			class_dir = os.path.join(ornt_root, primary_class_name)
+			correct_path = os.path.join(class_dir, 'correct', f"{video_label}_{frame_num}.jpg")
+			if not os.path.exists(correct_path):
 				continue
-			secondary_class_name, existing_path = find_matching_crop(class_dir, video_label, frame_num, x1, y1)
-			if existing_path is None:
+			upright = bg.crop_rotated_upright(ann_frame, head, tail, width)
+			if upright is None or upright.size == 0:
 				continue
-			if oriented:
-				crop = bg.crop_black_masked(ann_frame, corners)
-			else:
-				crop = ann_frame[y1:y2, x1:x2]
-			if crop is None or crop.size == 0:
-				continue
-			cv2.imwrite(existing_path, crop)
-			print(f"  Regenerated secondary crop ({crop_root}/{primary_class_name}/{secondary_class_name}): {os.path.basename(existing_path)}")
-
-		# --- orientation ('correct'/'null') crops, oriented projects only ---
-		if oriented:
-			head, tail, width = bg.head_tail_width_from_corners(corners)
-			for ornt_root, ann_frame in (('annot_static_ornt', static_final), ('annot_motion_ornt', motion_final)):
-				if ann_frame is None:
-					continue
-				class_dir = os.path.join(ornt_root, primary_class_name)
-				correct_path = os.path.join(class_dir, 'correct', f"{video_label}_{frame_num}.jpg")
-				if not os.path.exists(correct_path):
-					continue
-				upright = bg.crop_rotated_upright(ann_frame, head, tail, width)
-				if upright is None or upright.size == 0:
-					continue
-				cv2.imwrite(correct_path, upright)
-				null_dir = os.path.join(class_dir, 'null')
-				for i, rotated in enumerate(bg.rotate_90_variants(upright)):
-					null_path = os.path.join(null_dir, f"{video_label}_{frame_num}_{i}.jpg")
-					if os.path.exists(null_path):
-						cv2.imwrite(null_path, rotated)
-				print(f"  Regenerated orientation crops ({ornt_root}/{primary_class_name}): {video_label}_{frame_num}")
+			cv2.imwrite(correct_path, upright)
+			null_dir = os.path.join(class_dir, 'null')
+			for i, rotated in enumerate(bg.rotate_90_variants(upright)):
+				null_path = os.path.join(null_dir, f"{video_label}_{frame_num}_{i}.jpg")
+				if os.path.exists(null_path):
+					cv2.imwrite(null_path, rotated)
+			print(f"  Regenerated orientation crops ({ornt_root}/{primary_class_name}): {video_label}_{frame_num}")
 
 
 # -----------------------
@@ -422,7 +383,8 @@ STREAM_DIRS = ('annot_static', 'annot_motion')
 
 
 def _read_label_file(path):
-	"""[(cls, xc, yc, bw, bh)] from a YOLO label file; missing file -> []."""
+	"""[(cls, coords)] from a YOLO label file, coords being the line's remaining fields
+	as strings (4 for a box, 8 corners for an oriented box); missing file -> []."""
 	rows = []
 	if not os.path.exists(path):
 		return rows
@@ -432,7 +394,7 @@ def _read_label_file(path):
 			if len(parts) < 5:
 				continue
 			try:
-				rows.append((int(parts[0]), parts[1], parts[2], parts[3], parts[4]))
+				rows.append((int(parts[0]), tuple(parts[1:])))
 			except ValueError:
 				continue
 	return rows
@@ -441,8 +403,8 @@ def _read_label_file(path):
 def _write_label_file(path, rows):
 	os.makedirs(os.path.dirname(path), exist_ok=True)
 	with open(path, 'w') as f:
-		for cls, xc, yc, bw, bh in rows:
-			f.write(f"{cls} {xc} {yc} {bw} {bh}\n")
+		for cls, coords in rows:
+			f.write(f"{cls} {' '.join(coords)}\n")
 
 
 def _index_label_trees():
@@ -519,8 +481,8 @@ def relabel_datasets(mode, n_static, save_empty_frames):
 			rows = list(static_rows)
 			if not already_merged:
 				seen = set(rows)
-				for cls, xc, yc, bw, bh in motion_rows:
-					entry = (cls + n_static, xc, yc, bw, bh)
+				for cls, coords in motion_rows:
+					entry = (cls + n_static, coords)
 					if entry not in seen:
 						seen.add(entry)
 						rows.append(entry)
@@ -535,8 +497,8 @@ def relabel_datasets(mode, n_static, save_empty_frames):
 		else:  # split
 			# Both trees hold the same global-index rows; read whichever exists.
 			rows = _read_label_file(static_path) or _read_label_file(motion_path)
-			static_rows = [(c, xc, yc, bw, bh) for c, xc, yc, bw, bh in rows if c < n_static]
-			motion_rows = [(c - n_static, xc, yc, bw, bh) for c, xc, yc, bw, bh in rows if c >= n_static]
+			static_rows = [(c, coords) for c, coords in rows if c < n_static]
+			motion_rows = [(c - n_static, coords) for c, coords in rows if c >= n_static]
 			for tree, tree_rows, tree_split in (('annot_static', static_rows, static_split or split),
 												('annot_motion', motion_rows, motion_split or split)):
 				path = os.path.join(tree, 'labels', tree_split, f"{base}.txt")
@@ -626,7 +588,7 @@ def _delete_frame_crops(video_label, frame):
 def recrop_frame(base_name, boxes, crops_for_frame, static_final, motion_final, params):
 	"""Re-cut one frame's secondary crops into the stream(s) the switches ask for.
 
-	`boxes` is [(global_primary_idx, x1, y1, x2, y2)] recovered from the label
+	`boxes` is [(global_primary_idx, x1, y1, x2, y2, corners)] recovered from the label
 	file, `crops_for_frame` the {(x1, y1): secondary_name} recorded before the old
 	crops were deleted. Matching is by top-left corner with the same +/-2 px
 	tolerance index_annotations uses, because the coordinates make a round trip
@@ -636,14 +598,15 @@ def recrop_frame(base_name, boxes, crops_for_frame, static_final, motion_final, 
 	written = 0
 	for (cx1, cy1), secondary_name in crops_for_frame.items():
 		match = None
-		for gidx, x1, y1, x2, y2 in boxes:
-			if abs(x1 - cx1) <= 2 and abs(y1 - cy1) <= 2:
-				match = (gidx, x1, y1, x2, y2)
+		for box in boxes:
+			if abs(box[1] - cx1) <= 2 and abs(box[2] - cy1) <= 2:
+				match = box
 				break
 		if match is None:
 			print(f"  {base_name}: no box under crop at ({cx1},{cy1}) — crop dropped")
 			continue
-		gidx, x1, y1, x2, y2 = match
+		gidx, x1, y1, x2, y2 = match[:5]
+		corners = match[5] if len(match) > 5 else None   # oriented labels only
 		if params['secondary_both_streams']:
 			targets = (('annot_static_crop', static_final), ('annot_motion_crop', motion_final))
 		elif gidx < params['n_static']:
@@ -653,7 +616,8 @@ def recrop_frame(base_name, boxes, crops_for_frame, static_final, motion_final, 
 		for base_crop_dir, source_img in targets:
 			if source_img is None:
 				continue
-			crop = source_img[y1:y2, x1:x2]
+			crop = (bg.crop_black_masked(source_img, corners) if corners is not None
+					else source_img[y1:y2, x1:x2])
 			if crop is None or crop.size == 0:
 				continue
 			class_dir = os.path.join(base_crop_dir, secondary_name)
@@ -664,8 +628,10 @@ def recrop_frame(base_name, boxes, crops_for_frame, static_final, motion_final, 
 
 
 def boxes_from_labels(base_name, trees, params, img_w, img_h):
-	"""[(global_primary_idx, x1, y1, x2, y2)] for a frame, from whichever label
-	tree holds it, with the motion tree's indices lifted into the global space."""
+	"""[(global_primary_idx, x1, y1, x2, y2, corners)] for a frame, from whichever
+	label tree holds it, with the motion tree's indices lifted into the global space.
+	x1..y2 is the axis-aligned envelope (what crop file names record); corners is
+	the oriented box's 4 pixel corners, or None for an axis-aligned label."""
 	boxes = []
 	seen = set()
 	for tree, split in trees.items():
@@ -673,12 +639,18 @@ def boxes_from_labels(base_name, trees, params, img_w, img_h):
 		offset = 0
 		if tree == 'annot_motion' and not params['primary_both_streams']:
 			offset = params['n_static']
-		for cls, xc, yc, bw, bh in _read_label_file(path):
-			x1, y1, x2, y2 = _norm_to_pixels(xc, yc, bw, bh, img_w, img_h)
-			entry = (cls + offset, x1, y1, x2, y2)
-			if entry not in seen:
-				seen.add(entry)
-				boxes.append(entry)
+		for cls, coords in _read_label_file(path):
+			corners = None
+			if len(coords) >= 8:
+				corners = bg.denorm_corners([(float(coords[i]), float(coords[i + 1])) for i in range(0, 8, 2)],
+											img_w, img_h)
+				x1, y1, x2, y2 = (int(v) for v in bg.axis_aligned_bounds(corners))
+			else:
+				x1, y1, x2, y2 = _norm_to_pixels(*coords[:4], img_w, img_h)
+			key = (cls + offset, x1, y1, x2, y2)
+			if key not in seen:
+				seen.add(key)
+				boxes.append(key + (corners,))
 	return boxes
 
 
