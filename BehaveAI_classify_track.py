@@ -904,6 +904,12 @@ def maybe_retrain(model_type, yaml_path, project_path, model_path, classifier, e
 	augmentation defaults for a specific model type such as the head/tail classifier).
 	Returns True if a training run was performed, False otherwise.
 	"""
+	# Code-level training settings (e.g. ORNT_TRAIN_KWARGS for the orientation
+	# classifiers) travel to the training subprocess with the INI overrides,
+	# which take precedence when both set the same argument.
+	if extra_train_kwargs:
+		train_overrides = {**extra_train_kwargs, **(train_overrides or {})}
+
 
 	# Determine whether this is a motion model by naming
 	is_motion_model = ('motion' in model_type.lower()) or ('secondary_motion' in project_path.lower()) or ('primary_motion' in project_path.lower())
@@ -1037,34 +1043,6 @@ ornt_motion_models = None
 # rotations, both already inside the null bucket, so it never crosses the correct/null boundary.
 ORNT_TRAIN_KWARGS = {'auto_augment': None, 'fliplr': 0.0, 'flipud': 0.5}
 
-if disambiguate_head_tail:
-	ornt_static_models = {}
-	ornt_motion_models = {}
-	for primary_class in primary_classes:
-		if primary_static_classes[0] != '0':
-			data_dir = os.path.join(static_ornt_base_dir, primary_class)
-			if os.path.isdir(data_dir):
-				model_dir = f"model_ornt_static_{primary_class}"
-				weights_path = os.path.join(model_dir, "train", "weights", "best.pt")
-				maybe_retrain(model_dir, data_dir, model_dir, weights_path, secondary_classifier, secondary_epochs, 224,
-							  extra_train_kwargs=ORNT_TRAIN_KWARGS)
-				if use_ncnn == 'true':
-					ornt_static_models[primary_class] = load_model_with_ncnn_preference(weights_path, "classify")
-				else:
-					ornt_static_models[primary_class] = YOLO(weights_path)
-
-		if primary_motion_classes[0] != '0':
-			data_dir = os.path.join(motion_ornt_base_dir, primary_class)
-			if os.path.isdir(data_dir):
-				model_dir = f"model_ornt_motion_{primary_class}"
-				weights_path = os.path.join(model_dir, "train", "weights", "best.pt")
-				maybe_retrain(model_dir, data_dir, model_dir, weights_path, secondary_classifier, secondary_epochs, 224,
-							  extra_train_kwargs=ORNT_TRAIN_KWARGS)
-				if use_ncnn == 'true':
-					ornt_motion_models[primary_class] = load_model_with_ncnn_preference(weights_path, "classify")
-				else:
-					ornt_motion_models[primary_class] = YOLO(weights_path)
-
 
 def _orient_conf(model, img):
 	"""Probability the given whole crop is in the 'correct' (head-left, tail-right) orientation,
@@ -1155,6 +1133,36 @@ if __name__ == '__main__':
 				overlap_h=sahi_overlap_height_ratio, overlap_w=sahi_overlap_width_ratio)
 		maybe_retrain('primary motion', _motion_train_yaml, primary_motion_project_path,
 			primary_motion_model_path, primary_classifier, primary_epochs, primary_imgsz, patience=train_patience, train_overrides=primary_motion_train_overrides, workers=train_workers)
+
+	# Per-primary head/tail orientation classifiers (oriented projects with
+	# disambiguate_head_tail only), trained after the detectors they serve.
+	if disambiguate_head_tail:
+		ornt_static_models = {}
+		ornt_motion_models = {}
+		for primary_class in primary_classes:
+			if primary_static_classes:
+				data_dir = os.path.join(static_ornt_base_dir, primary_class)
+				if os.path.isdir(data_dir):
+					model_dir = f"model_ornt_static_{primary_class}"
+					weights_path = os.path.join(model_dir, "train", "weights", "best.pt")
+					maybe_retrain(model_dir, data_dir, model_dir, weights_path, secondary_classifier, secondary_epochs, 224,
+								  extra_train_kwargs=ORNT_TRAIN_KWARGS)
+					if use_ncnn == 'true':
+						ornt_static_models[primary_class] = load_model_with_ncnn_preference(weights_path, "classify")
+					else:
+						ornt_static_models[primary_class] = YOLO(weights_path)
+
+			if primary_motion_classes:
+				data_dir = os.path.join(motion_ornt_base_dir, primary_class)
+				if os.path.isdir(data_dir):
+					model_dir = f"model_ornt_motion_{primary_class}"
+					weights_path = os.path.join(model_dir, "train", "weights", "best.pt")
+					maybe_retrain(model_dir, data_dir, model_dir, weights_path, secondary_classifier, secondary_epochs, 224,
+								  extra_train_kwargs=ORNT_TRAIN_KWARGS)
+					if use_ncnn == 'true':
+						ornt_motion_models[primary_class] = load_model_with_ncnn_preference(weights_path, "classify")
+					else:
+						ornt_motion_models[primary_class] = YOLO(weights_path)
 
 	if hierarchical_mode:
 		# Static stream (pooled over all static primaries)
