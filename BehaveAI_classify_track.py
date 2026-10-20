@@ -197,6 +197,13 @@ def record_stream_verdict(md, det):
 	if det['primary_conf'] > md.get(key_conf, 0.0):
 		md[key_cls] = det['primary_class']
 		md[key_conf] = det['primary_conf']
+
+
+def _start_stream_verdicts(md, det):
+	"""merge_source_detections on_new hook: a new merged object starts with no
+	verdict from either stream, then records the detection that created it."""
+	md.update({'static_class': '', 'static_conf': 0.0, 'motion_class': '', 'motion_conf': 0.0})
+	record_stream_verdict(md, det)
 # --------------------------------------------------------------------
 
 
@@ -581,10 +588,8 @@ try:
 	tracker_match_thresh = float(config['DEFAULT'].get('tracker_match_thresh', '0.8'))
 	tracker_gmc_method = config['DEFAULT'].get('tracker_gmc_method', 'sparseOptFlow')
 
-	match_distance_thresh = float(config['DEFAULT'].get('match_distance_thresh', '200'))
 	delete_after_missed = float(config['DEFAULT'].get('delete_after_missed', '5'))
 
-	centroid_merge_thresh = float(config['DEFAULT'].get('centroid_merge_thresh', '50'))
 	# tracking thresholds are ratios of each track/detection's own estimated body scale
 	# (box_geometry.detection_scale), not absolute pixels - see kalman_tracker.py
 	# Legacy pixel keys are converted (behaveai_config.resolve_tracking_ratios).
@@ -1235,28 +1240,7 @@ if __name__ == '__main__':
 
 	progress_update = 10 # print progress every n frames
 
-	def iou(box1, box2):
-		xa = max(box1[0], box2[0]); ya = max(box1[1], box2[1])
-		xb = min(box1[2], box2[2]); yb = min(box1[3], box2[3])
-		inter = max(0, xb-xa) * max(0, yb-ya)
-		area1 = (box1[2]-box1[0])*(box1[3]-box1[1])
-		area2 = (box2[2]-box2[0])*(box2[3]-box2[1])
-		# A box can be degenerate (zero width or height): YOLO occasionally
-		# returns one thinner than a pixel and int() collapses it. There is no
-		# area to express the intersection as a proportion of, and inter is 0
-		# anyway, so report no overlap instead of dividing by zero -- that crash
-		# used to kill the run 88% into a video.
-		if area1 <= 0 or area2 <= 0:
-			return 0
-		prop1 = inter/area1
-		prop2 = inter/area2
-		# return the larger proportional overlap - e.g. if one box is entirely inside another, this will return a 1.0, whereas the previous wouldn't
-		if prop1 > prop2:
-			return prop1 if prop1 > 0 else 0
-		else:
-			return prop2 if prop2 > 0 else 0
-		# ~ union = area1 + area2 - inter
-		# ~ return inter/union if union > 0 else 0
+	iou = bg.iou  # shared axis-aligned overlap-proportion helper (box_geometry.py)
 
 
 	# --- MAIN PROCESSING -----------------------------------------------------
@@ -1537,90 +1521,13 @@ if __name__ == '__main__':
 						  f"{len(all_detections) - len(_usable)} zero-area detection(s)")
 				all_detections = _usable
 
-				# Merge detections based on proximity
-				merged_detections = []
-				for det in all_detections:
-					x1, y1, x2, y2 = det['coords']
-					cx, cy = (x1+x2)//2, (y1+y2)//2
-
-					# Find matching existing detection
-					matched = False
-					for md in merged_detections:
-						md_cx, md_cy = md['centroid']
-						dist = np.hypot(cx - md_cx, cy - md_cy)
-
-						# Calculate IOU
-						md_x1, md_y1, md_x2, md_y2 = md['coords']
-						overlap = iou((x1, y1, x2, y2), (md_x1, md_y1, md_x2, md_y2))
-						ms_source = md['source']
-
-						if dist < centroid_merge_thresh or overlap > iou_thresh:
-							# Record what each stream said BEFORE the winner-takes-all
-							# arbitration below overwrites primary_class.
-							record_stream_verdict(md, det)
-
-							# Merge classes - keep highest confidence detection for each source
-							if det['source'] == ms_source or dominant_source == 'confidence': # mathcing sources so select best, or confidence strategy used
-								if det['source'] == 'static':
-									# Keep highest confidence static detection
-									if 'primary_conf' not in md or det['primary_conf'] > md['primary_conf']:
-										md['primary_class'] = det['primary_class']
-										md['primary_conf'] = det['primary_conf']
-										md['coords'] = det['coords']  # Update to higher conf box
-										md['centroid'] = (cx, cy)
-										md['source'] = det['source']
-								else:  # motion source
-									# Keep highest confidence motion detection
-									if 'primary_conf' not in md or det['primary_conf'] > md['primary_conf']:
-										md['primary_class'] = det['primary_class']
-										md['primary_conf'] = det['primary_conf']
-										md['coords'] = det['coords']  # Update to higher conf box
-										md['centroid'] = (cx, cy)
-										md['source'] = det['source']
-							elif det['source'] == 'static' and dominant_source == 'static':
-									# Keep static detection
-									md['primary_class'] = det['primary_class']
-									md['primary_conf'] = det['primary_conf']
-									md['coords'] = det['coords']  # Update to higher conf box
-									md['centroid'] = (cx, cy)
-									md['source'] = det['source']
-							elif det['source'] == 'motion' and dominant_source == 'motion':
-									# Keep motion detection
-									md['primary_class'] = det['primary_class']
-									md['primary_conf'] = det['primary_conf']
-									md['coords'] = det['coords']  # Update to higher conf box
-									md['centroid'] = (cx, cy)
-									md['source'] = det['source']
-
-
-							matched = True
-							break
-
-					if not matched:
-						# Add as new detection
-						new_det = {
-							'coords': det['coords'],
-							'centroid': (cx, cy),
-							'source': det['source'],
-							'static_class': '',
-							'static_conf': 0.0,
-							'motion_class': '',
-							'motion_conf': 0.0,
-						}
-						record_stream_verdict(new_det, det)
-						if det['source'] == 'static':
-							new_det['primary_class'] = det['primary_class']
-							new_det['primary_conf'] = det['primary_conf']
-							# ~ if 'secondary_static_class' in det:
-								# ~ new_det['secondary_static_class'] = det['secondary_static_class']
-								# ~ new_det['secondary_static_conf'] = det['secondary_static_conf']
-						else:  # motion source
-							new_det['primary_class'] = det['primary_class']
-							new_det['primary_conf'] = det['primary_conf']
-							# ~ if 'secondary_motion_class' in det:
-								# ~ new_det['secondary_motion_class'] = det['secondary_motion_class']
-								# ~ new_det['secondary_motion_conf'] = det['secondary_motion_conf']
-						merged_detections.append(new_det)
+				# Merge static/motion detections into one per physical object, respecting
+				# dominant_source - the rule shared with BehaveAI_live.py and the annotation
+				# tool (box_geometry.py). The hooks keep each stream's own best verdict
+				# (static_class/motion_class) for the per-stream CSV columns.
+				merged_detections = bg.merge_source_detections(
+					all_detections, centroid_merge_ratio, iou_thresh, dominant_source,
+					on_match=record_stream_verdict, on_new=_start_stream_verdicts)
 	
 	
 	

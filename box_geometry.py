@@ -236,7 +236,8 @@ def detection_scale(det):
 	return 0.5 * (abs(x2 - x1) + abs(y2 - y1))
 
 
-def merge_source_detections(all_detections, centroid_merge_ratio, iou_thresh, dominant_source):
+def merge_source_detections(all_detections, centroid_merge_ratio, iou_thresh, dominant_source,
+							on_match=None, on_new=None):
 	"""Merge per-frame detections collected from the static and motion streams into one
 	detection per physical object, resolving which stream's classification wins per the
 	project's `dominant_source` setting. This is the single canonical implementation of that
@@ -266,7 +267,12 @@ def merge_source_detections(all_detections, centroid_merge_ratio, iou_thresh, do
 
 	Returns merged_detections: one dict per physical object, each with 'coords', 'centroid',
 	'source', 'primary_class', 'primary_conf', 'primary_class_combined', 'primary_conf_combined',
-	and 'head'/'tail'/'width' (None when not oriented)."""
+	and 'head'/'tail'/'width' (None when not oriented).
+
+	Optional hooks let a caller keep its own per-object bookkeeping without a second copy of
+	this rule: on_match(merged, det) runs for every raw detection matched to an existing
+	merged object, BEFORE the winner is decided (so it still sees both verdicts), and
+	on_new(merged, det) runs once when a raw detection starts a new merged object."""
 	merged_detections = []
 	for det in all_detections:
 		x1, y1, x2, y2 = det['coords']
@@ -297,6 +303,8 @@ def merge_source_detections(all_detections, centroid_merge_ratio, iou_thresh, do
 			ms_source = md['source']
 
 			if within_centroid or overlap > iou_thresh:
+				if on_match is not None:
+					on_match(md, det)
 				take_it = False
 				if det['source'] == ms_source or dominant_source == 'confidence':
 					# matching sources so select best, or confidence strategy used
@@ -321,7 +329,7 @@ def merge_source_detections(all_detections, centroid_merge_ratio, iou_thresh, do
 				break
 
 		if not matched:
-			merged_detections.append({
+			new_md = {
 				'coords': det['coords'],
 				'centroid': (cx, cy),
 				'source': det['source'],
@@ -330,7 +338,10 @@ def merge_source_detections(all_detections, centroid_merge_ratio, iou_thresh, do
 				'primary_class_combined': '',
 				'primary_conf_combined': 0.0,
 				'head': det.get('head'), 'tail': det.get('tail'), 'width': det.get('width'),
-			})
+			}
+			if on_new is not None:
+				on_new(new_md, det)
+			merged_detections.append(new_md)
 
 	return merged_detections
 
