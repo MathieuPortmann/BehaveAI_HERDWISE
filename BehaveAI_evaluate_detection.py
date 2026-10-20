@@ -56,7 +56,7 @@ import argparse
 import behaveai_eval_common as ec
 from behaveai_config import (
 	get_species_list, load_ethogram_for_species,
-	load_stream_training_config, stream_label_classes,
+	load_stream_training_config, stream_label_classes, resolve_tracking_ratios,
 )
 from behaveai_holdout import is_holdout_video, video_label_for_annotation
 
@@ -80,11 +80,18 @@ def read_yolo_label(path, class_names):
 				continue
 			try:
 				ci = int(float(p[0]))
-				cx, cy, w, h = (float(p[1]), float(p[2]), float(p[3]), float(p[4]))
+				if len(p) >= 9:
+					# oriented label: scored on its axis-aligned envelope, like the
+					# envelope the pipeline matches and merges on
+					xs = [float(v) for v in p[1:9:2]]
+					ys = [float(v) for v in p[2:9:2]]
+					box = (min(xs), min(ys), max(xs), max(ys))
+				else:
+					box = ec.yolo_to_xyxy(float(p[1]), float(p[2]), float(p[3]), float(p[4]))
 			except ValueError:
 				continue
 			name = class_names[ci] if 0 <= ci < len(class_names) else str(ci)
-			out.append((name, ec.yolo_to_xyxy(cx, cy, w, h)))
+			out.append((name, box))
 	return out
 
 
@@ -95,7 +102,8 @@ def predict_stream(model, img_path, conf, class_names):
 	r = res[0]
 	h, w = r.orig_shape
 	dets = []
-	for box in r.boxes:
+	boxes = r.obb if getattr(r, 'obb', None) is not None else r.boxes   # OBB model: envelope
+	for box in boxes:
 		x1, y1, x2, y2 = box.xyxy[0].tolist()
 		ci = int(box.cls[0])
 		name = class_names[ci] if 0 <= ci < len(class_names) else str(ci)
@@ -168,20 +176,36 @@ def build_sahi_model(yolo_model, conf):
 # Stream merge -- faithful replica of BehaveAI_classify_track.py:1346-1430
 # ---------------------------------------------------------------------------
 
-def merge_detections(dets, centroid_thresh, iou_thresh, dominant_source):
+def merge_detections(dets, centroid_thresh, iou_thresh, dominant_source,
+					 centroid_ratio=None, frame_wh=None):
 	"""Merge per-stream detections into one set, keeping (for a matched pair) the
 	winner per the dominant_source rule. Input dets must be static-first then
-	motion (the pipeline's append order), each carrying 'source'."""
+	motion (the pipeline's append order), each carrying 'source'.
+
+	Coordinates are normalised. With centroid_ratio and frame_wh the centroid gate is
+	the pipeline's own (box_geometry.merge_source_detections): the pixel distance must
+	be below centroid_ratio x the pair's average body size (0.5 * (w + h) in pixels);
+	otherwise centroid_thresh is a constant normalised distance."""
 	merged = []
+	W, H = frame_wh if frame_wh else (1.0, 1.0)
+
+	def _scale(c):
+		return 0.5 * (abs(c[2] - c[0]) * W + abs(c[3] - c[1]) * H)
+
 	for det in dets:
 		x1, y1, x2, y2 = det['coords']
 		cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
 		matched = False
 		for md in merged:
 			mcx, mcy = md['centroid']
-			dist = math.hypot(cx - mcx, cy - mcy)
+			if centroid_ratio is not None:
+				dist = math.hypot((cx - mcx) * W, (cy - mcy) * H)
+				gate = centroid_ratio * 0.5 * (_scale(det['coords']) + _scale(md['coords']))
+			else:
+				dist = math.hypot(cx - mcx, cy - mcy)
+				gate = centroid_thresh
 			overlap = ec.containment(det['coords'], md['coords'])
-			if dist < centroid_thresh or overlap > iou_thresh:
+			if dist < gate or overlap > iou_thresh:
 				same = (det['source'] == md['source'])
 				if same or dominant_source == 'confidence':
 					if det['primary_conf'] > md['primary_conf']:
@@ -280,7 +304,8 @@ def main():
 			  f"{len(static_classes)} classes.")
 
 	conf_thresh = a.conf if a.conf is not None else float(d.get('primary_conf_thresh', '0.5'))
-	centroid_merge_thresh = float(d.get('centroid_merge_thresh', '50'))
+	# The pipeline's merge gate: a ratio of body size (legacy pixel keys converted).
+	centroid_merge_ratio = resolve_tracking_ratios(config, project_dir)['centroid_merge_ratio']
 	iou_thresh = float(d.get('iou_thresh', '0.95'))
 	dominant_source = d.get('dominant_source', 'confidence').lower()
 	val_frequency = float(d.get('val_frequency', '0.1'))
@@ -363,39 +388,40 @@ def main():
 		gt_union = ec.dedup_boxes([b for _, b in static_gt] + [b for _, b in motion_gt], thr=a.iou)
 
 		static_dets = []
-		ref_w = None
+		ref_w = ref_h = None
 		if model_static is not None and s_entry:
 			if sahi_static is not None:
-				static_dets, (ref_w, _) = predict_stream_sahi(
+				static_dets, (ref_w, ref_h) = predict_stream_sahi(
 					sahi_static, s_entry['image'], static_classes, sahi_cfg)
 			else:
-				static_dets, (ref_w, _) = predict_stream(
+				static_dets, (ref_w, ref_h) = predict_stream(
 					model_static, s_entry['image'], conf_thresh, static_classes)
 		motion_dets = []
 		if model_motion is not None and m_entry:
 			if sahi_motion is not None:
-				motion_dets, (mw, _) = predict_stream_sahi(
+				motion_dets, (mw, mh) = predict_stream_sahi(
 					sahi_motion, m_entry['image'], motion_classes, sahi_cfg)
 			else:
-				motion_dets, (mw, _) = predict_stream(
+				motion_dets, (mw, mh) = predict_stream(
 					model_motion, m_entry['image'], conf_thresh, motion_classes)
 			if ref_w is None:
-				ref_w = mw
+				ref_w, ref_h = mw, mh
 		for de in static_dets:
 			de['source'] = 'static'
 		for de in motion_dets:
 			de['source'] = 'motion'
 
-		centroid_thresh_norm = centroid_merge_thresh / ref_w if ref_w else 0.0
-		merged = merge_detections(static_dets + motion_dets, centroid_thresh_norm, iou_thresh, dominant_source)
+		_wh = (ref_w, ref_h) if ref_w else None
+		_mkw = dict(centroid_ratio=centroid_merge_ratio, frame_wh=_wh) if _wh else {}
+		merged = merge_detections(static_dets + motion_dets, 0.0, iou_thresh, dominant_source, **_mkw)
 
 		# Same routine for every variant (see module docstring): with a single
 		# source the `same` branch always wins, so merge_detections degenerates to
 		# exactly the intra-stream de-duplication the merged variant also gets.
 		# The threshold is deliberately the one computed for the merged pass -- a
 		# per-variant threshold would reintroduce the asymmetry it removes.
-		static_solo = merge_detections(static_dets, centroid_thresh_norm, iou_thresh, dominant_source)
-		motion_solo = merge_detections(motion_dets, centroid_thresh_norm, iou_thresh, dominant_source)
+		static_solo = merge_detections(static_dets, 0.0, iou_thresh, dominant_source, **_mkw)
+		motion_solo = merge_detections(motion_dets, 0.0, iou_thresh, dominant_source, **_mkw)
 		variant_dets = {'static': static_solo, 'motion': motion_solo, 'merged': merged}
 		n_gt_union += len(gt_union)
 		for v in variants:
@@ -413,7 +439,7 @@ def main():
 		_accumulate_classification(motion_gt, motion_dets, a.iou, cls_conf['motion'], cls_gt_support['motion'])
 		n_frames += 1
 
-	_write_outputs(project_dir, config_path, a, conf_thresh, centroid_merge_thresh, iou_thresh,
+	_write_outputs(project_dir, config_path, a, conf_thresh, centroid_merge_ratio, iou_thresh,
 				   dominant_source, val_frequency, n_frames, n_gt_union, det,
 				   cls_conf, cls_gt_support, static_classes, motion_classes,
 				   variant='tiled' if use_tiled else 'plain')
@@ -449,7 +475,7 @@ def _class_metrics(conf_dict, classes):
 	return rows
 
 
-def _write_outputs(project_dir, config_path, args, conf_thresh, centroid_merge_thresh, iou_thresh,
+def _write_outputs(project_dir, config_path, args, conf_thresh, centroid_merge_ratio, iou_thresh,
 				   dominant_source, val_frequency, n_frames, n_gt_union, det,
 				   cls_conf, cls_gt_support, static_classes, motion_classes,
 				   variant='plain'):
@@ -467,7 +493,7 @@ def _write_outputs(project_dir, config_path, args, conf_thresh, centroid_merge_t
 	lines.append(f"frames scored      : {n_frames}")
 	lines.append(f"GT animals (union) : {n_gt_union}")
 	lines.append(f"primary_conf_thresh: {conf_thresh}")
-	lines.append(f"merge              : centroid_merge_thresh={centroid_merge_thresh}px, "
+	lines.append(f"merge              : centroid_merge_ratio={centroid_merge_ratio:.3f} x body size, "
 				 f"iou_thresh(containment)={iou_thresh}, dominant_source={dominant_source}")
 	lines.append("                     (applied to all three variants -- the single-stream "
 				 "ones to themselves)")

@@ -51,9 +51,11 @@ def load_boxes_csv(csv_path):
 	must accept a plain <video>_tracking.csv with no ground coordinates at all.
 
 	Returns {'box': {(frame, id): (x1,y1,x2,y2)}, 'age': {id: label},
-	         'id_frames': {id: [frames]}, 'has_bbox': bool}.
+	         'id_frames': {id: [frames]}, 'has_bbox': bool,
+	         'length': {(frame, id): px}}. 'length' is the head-tail length of an
+	oriented box (box_shape = oriented adds a `length` column); empty otherwise.
 	"""
-	box, id_frames = {}, defaultdict(list)
+	box, id_frames, length = {}, defaultdict(list), {}
 	age_votes = defaultdict(lambda: defaultdict(float))
 	has_bbox = False
 	with open(csv_path, newline='', encoding='utf-8') as f:
@@ -73,6 +75,12 @@ def load_boxes_csv(csv_path):
 						box[(frame, tid)] = (x1, y1, x2, y2)
 				except (ValueError, TypeError):
 					pass
+			try:
+				body = float(r.get('length') or 0.0)
+				if body > 0:
+					length[(frame, tid)] = body
+			except (ValueError, TypeError):
+				pass
 			label = (r.get('age_class', '') or '').strip()
 			if label:
 				try:
@@ -83,7 +91,7 @@ def load_boxes_csv(csv_path):
 	age = {tid: max(v, key=v.get) for tid, v in age_votes.items()}
 	return {'box': box, 'age': age,
 			'id_frames': {t: sorted(fs) for t, fs in id_frames.items()},
-			'has_bbox': has_bbox}
+			'has_bbox': has_bbox, 'length': length}
 
 
 def foal_flags(track_data):
@@ -105,16 +113,19 @@ def _collect_adult_boxes(track_data, is_foal):
 
 	y_base = bottom of the box (y2, the feet). size = the larger box side
 	(orientation-robust: a horse's apparent length dominates whether it is
-	lying broadside or facing the camera).
+	lying broadside or facing the camera) - or, for an oriented box, its true
+	head-tail length, which the envelope's sides under- or over-state when the
+	animal stands diagonally in the image.
 	"""
 	box = track_data['box']
+	length = track_data.get('length') or {}
 	frames, y_base, size = [], [], []
 	for (frame, tid), (x1, y1, x2, y2) in box.items():
 		if is_foal.get(tid, False):
 			continue
 		frames.append(frame)
 		y_base.append(y2)
-		size.append(max(x2 - x1, y2 - y1))
+		size.append(length.get((frame, tid)) or max(x2 - x1, y2 - y1))
 	return (np.asarray(frames, dtype=int),
 			np.asarray(y_base, dtype=float),
 			np.asarray(size, dtype=float))

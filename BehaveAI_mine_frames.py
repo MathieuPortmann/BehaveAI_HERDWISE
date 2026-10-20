@@ -219,7 +219,10 @@ def _label_files(annot_dir):
 
 
 def _read_label_file(path):
-	"""YOLO label file -> [(class_index, xc, yc, w, h)], skipping junk lines."""
+	"""YOLO label file -> [(class_index, xc, yc, w, h)], skipping junk lines.
+
+	An oriented label (class + 4 normalised corners) is reduced to its axis-aligned
+	envelope, which is all the static/motion pairing below compares."""
 	rows = []
 	try:
 		with open(path, 'r', encoding='utf-8', errors='replace') as f:
@@ -228,8 +231,14 @@ def _read_label_file(path):
 				if len(parts) < 5:
 					continue
 				try:
-					rows.append((int(parts[0]), float(parts[1]), float(parts[2]),
-								 float(parts[3]), float(parts[4])))
+					if len(parts) >= 9:
+						xs = [float(v) for v in parts[1:9:2]]
+						ys = [float(v) for v in parts[2:9:2]]
+						rows.append((int(parts[0]), (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2,
+									 max(xs) - min(xs), max(ys) - min(ys)))
+					else:
+						rows.append((int(parts[0]), float(parts[1]), float(parts[2]),
+									 float(parts[3]), float(parts[4])))
 				except ValueError:
 					continue
 	except OSError:

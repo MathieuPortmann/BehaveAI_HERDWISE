@@ -75,3 +75,15 @@ def test_a_cross_stream_pair_still_collapses_to_one():
     out = _merge(dets)
     assert len(out) == 1
     assert out[0]['source'] == 'motion'
+
+
+def test_ratio_gate_follows_body_size_like_the_pipeline():
+    # 100x100 px boxes in a 1000x1000 frame -> body size 100 px. Centres 60 px apart:
+    # merged under ratio 0.7 (gate 70 px), kept apart under ratio 0.5 (gate 50 px).
+    # Containment is 0 here (no overlap), so only the centroid gate decides.
+    a = _det((0.10, 0.10, 0.20, 0.20), 0.9, 'static')
+    b = _det((0.16, 0.10, 0.26, 0.20), 0.8, 'motion')
+    b['coords'] = (0.16, 0.10, 0.26, 0.20)
+    near = merge_detections([a, b], 0.0, 1.1, DOMINANT, centroid_ratio=0.7, frame_wh=(1000, 1000))
+    far = merge_detections([dict(a), dict(b)], 0.0, 1.1, DOMINANT, centroid_ratio=0.5, frame_wh=(1000, 1000))
+    assert len(near) == 1 and len(far) == 2

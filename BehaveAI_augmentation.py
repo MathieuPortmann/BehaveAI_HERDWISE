@@ -436,6 +436,18 @@ def transform_labels(label_path, param_name, value):
             out_lines.append(line)
             continue
         cls = parts[0]
+        if len(parts) >= 9:
+            # Oriented label: 4 normalised corners in box_geometry's order
+            # [head_left, head_right, tail_right, tail_left]. A mirror swaps left and
+            # right relative to the head-tail axis, so swap within each pair to keep
+            # that convention (the head stays first).
+            pts = [[float(parts[i]), float(parts[i + 1])] for i in range(1, 9, 2)]
+            axis = 0 if param_name == 'flip_h' else 1
+            for p in pts:
+                p[axis] = 1.0 - p[axis]
+            pts = [pts[1], pts[0], pts[3], pts[2]]
+            out_lines.append(cls + ''.join(f" {x:.6f} {y:.6f}" for x, y in pts) + "\n")
+            continue
         xc, yc, bw, bh = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
         if param_name == 'flip_h':
             xc = 1.0 - xc

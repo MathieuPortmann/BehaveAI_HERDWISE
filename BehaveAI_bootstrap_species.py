@@ -70,7 +70,14 @@ def _iter_boxes(images_dir, labels_dir):
 				if len(parts) < 5:
 					continue
 				try:
-					xc, yc, bw, bh = parts[1:5]
+					if len(parts) >= 9:
+						# oriented label: crop its axis-aligned envelope
+						xs = [float(v) for v in parts[1:9:2]]
+						ys = [float(v) for v in parts[2:9:2]]
+						xc, yc = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+						bw, bh = max(xs) - min(xs), max(ys) - min(ys)
+					else:
+						xc, yc, bw, bh = parts[1:5]
 					x1, y1, x2, y2 = _norm_to_pixels(xc, yc, bw, bh, w, h)
 				except Exception:
 					continue

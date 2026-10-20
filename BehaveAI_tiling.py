@@ -71,6 +71,11 @@ def _read_labels(label_path):
 			p = line.split()
 			if len(p) < 5:
 				continue
+			if len(p) >= 9:
+				# Tiles crop axis-aligned boxes; clipping rotated boxes at tile edges is
+				# not implemented, and SAHI is switched off for box_shape = oriented.
+				raise ValueError(f"{label_path}: oriented (OBB) labels cannot be tiled - "
+								 f"SAHI tiling only supports box_shape = boxes")
 			try:
 				out.append((int(float(p[0])), float(p[1]), float(p[2]), float(p[3]), float(p[4])))
 			except ValueError:
