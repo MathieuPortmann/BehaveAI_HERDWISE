@@ -2224,21 +2224,19 @@ class AnnotatorTk:
 		self.status_label = tk.Label(self.buttons_frame, text='', anchor='w', fg='#444')
 		self.status_label.pack(side='top', fill='x', padx=2)
 
-		self.primary_buttons = []     # (btn, color_hex, global_primary_idx)
-		self.secondary_buttons = []   # (btn, color_hex, pool_idx)
+		# primary_buttons (btn, color_hex, global_primary_idx), secondary_buttons
+		# (btn, color_hex, pool_idx) and age_buttons (btn, color_hex, age_idx) are
+		# created by _build_ethogram_buttons().
 		self.species_buttons = []     # (btn, color_hex, species_idx)
-		self.age_buttons = []         # (btn, color_hex, age_idx)
 
 		# Number of buttons per row — controlled via Settings > Display Settings
 		BUTTONS_PER_ROW = buttons_per_row
-		n_static = len(primary_static_classes)
 
 		# --- Species group (model 0): always-valid sticky selection, pre-selected
 		# to the first configured species. Hidden when only one species is defined
-		# (today's single-species projects look exactly as before). Live reload of
-		# the primary/secondary/age ethogram on species switch is a follow-up TODO
-		# for when a 2nd species actually exists - selecting the (only) species
-		# today is a no-op beyond keeping active_species in sync.
+		# (today's single-species projects look exactly as before). Switching
+		# species reloads that species' ethogram, models and dataset folders and
+		# rebuilds the buttons below (see select_species).
 		self.species_frame = tk.LabelFrame(self.buttons_frame, text='Espèce')
 		if len(species_list) > 1:
 			for idx, name in enumerate(species_list):
@@ -2254,79 +2252,8 @@ class AnnotatorTk:
 				self.species_buttons.append((btn, color_hex, idx))
 			self.species_frame.pack(fill='x', pady=(0,2))
 
-		# --- Age group (model 0.5): same always-valid sticky pattern, scoped to
-		# the active species' age_classes. Hidden when no age classes are defined.
-		self.age_frame = tk.LabelFrame(self.buttons_frame, text='Âge')
-		if age_classes:
-			for idx, name in enumerate(age_classes):
-				color_hex = None
-				if idx < len(age_colors):
-					bgr = age_colors[idx]
-					color_hex = '#%02x%02x%02x' % (bgr[2], bgr[1], bgr[0])
-				key = age_classes_info[idx][0] if idx < len(age_classes_info) else ''
-				label = "{} ({})".format(name, key) if key else name
-				btn = tk.Button(self.age_frame, text=label, width=12, relief='raised',
-								command=lambda i=idx: self.select_age(i))
-				btn.grid(row=0, column=idx, padx=2, pady=2)
-				self.age_buttons.append((btn, color_hex, idx))
-			self.age_frame.pack(fill='x', pady=(0,2))
-
-		# --- Primary groups: two titled frames (Static / Motion) ---
-		self.primary_static_frame = tk.LabelFrame(self.buttons_frame, text='Primary — Static')
-		self.primary_motion_frame = tk.LabelFrame(self.buttons_frame, text='Primary — Motion')
-		self.primary_static_frame.pack(fill='x', pady=(0,2))
-		self.primary_motion_frame.pack(fill='x', pady=(0,2))
-
-		static_pos = 0
-		motion_pos = 0
-		for idx, name in enumerate(primary_classes):
-			if name == '0':
-				continue
-			color_hex = None
-			if idx < len(primary_colors):
-				bgr = primary_colors[idx]
-				color_hex = '#%02x%02x%02x' % (bgr[2], bgr[1], bgr[0])
-			key = primary_classes_info[idx][0] if idx < len(primary_classes_info) else ''
-			label = "{} ({})".format(name, key) if key else name
-			if idx < n_static:
-				parent = self.primary_static_frame
-				grid_row, grid_col = static_pos // BUTTONS_PER_ROW, static_pos % BUTTONS_PER_ROW
-				static_pos += 1
-			else:
-				parent = self.primary_motion_frame
-				grid_row, grid_col = motion_pos // BUTTONS_PER_ROW, motion_pos % BUTTONS_PER_ROW
-				motion_pos += 1
-			btn = tk.Button(parent, text=label, width=12, relief='raised',
-							command=lambda i=idx: self.select_primary(i))
-			btn.grid(row=grid_row, column=grid_col, padx=2, pady=2)
-			self.primary_buttons.append((btn, color_hex, idx))
-
-		# Hide empty primary group frames
-		if static_pos == 0:
-			self.primary_static_frame.pack_forget()
-		if motion_pos == 0:
-			self.primary_motion_frame.pack_forget()
-
-		# --- Secondary group: one titled frame, buttons pre-created, shown on demand ---
-		self.secondary_frame = tk.LabelFrame(self.buttons_frame, text='Secondary (optional)')
 		self._secondary_per_row = BUTTONS_PER_ROW
-		if hierarchical_mode:
-			for idx, name in enumerate(secondary_classes):
-				color_hex = None
-				if idx < len(secondary_colors):
-					bgr = secondary_colors[idx]
-					color_hex = '#%02x%02x%02x' % (bgr[2], bgr[1], bgr[0])
-				key = secondary_classes_info[idx][0] if idx < len(secondary_classes_info) else ''
-				label = "{} ({})".format(name, key) if key else name
-				btn = tk.Button(self.secondary_frame, text=label, width=12, relief='raised',
-								command=lambda i=idx: self.select_secondary(i))
-				# Pre-created but not gridded; refresh_secondary_buttons() shows the allowed subset.
-				self.secondary_buttons.append((btn, color_hex, idx))
-				# Explicit "none" option (pool index -2). Shown first for eligible primaries;
-				# selected by default so untouched eligible boxes become __none__ negatives.
-			none_btn = tk.Button(self.secondary_frame, text="none (n)", width=12, relief='raised',
-								 command=self.select_none)
-			self.secondary_buttons.append((none_btn, None, NONE_SEC))
+		self._build_ethogram_buttons()
 
 
 		# bind events
@@ -2431,12 +2358,117 @@ class AnnotatorTk:
 		self.update_button_states()
 		self.redraw()
 
+	def _build_ethogram_buttons(self):
+		"""Create the species-scoped button groups (age, primary static/motion,
+		secondary) from the current ethogram globals. Called at startup and again
+		by select_species after _load_ethogram_globals switched those globals."""
+		BUTTONS_PER_ROW = self._secondary_per_row
+		n_static = len(primary_static_classes)
+		self.primary_buttons = []
+		self.secondary_buttons = []
+		self.age_buttons = []
+		# --- Age group (model 0.5): same always-valid sticky pattern, scoped to
+		# the active species' age_classes. Hidden when no age classes are defined.
+		self.age_frame = tk.LabelFrame(self.buttons_frame, text='Âge')
+		if age_classes:
+			for idx, name in enumerate(age_classes):
+				color_hex = None
+				if idx < len(age_colors):
+					bgr = age_colors[idx]
+					color_hex = '#%02x%02x%02x' % (bgr[2], bgr[1], bgr[0])
+				key = age_classes_info[idx][0] if idx < len(age_classes_info) else ''
+				label = "{} ({})".format(name, key) if key else name
+				btn = tk.Button(self.age_frame, text=label, width=12, relief='raised',
+								command=lambda i=idx: self.select_age(i))
+				btn.grid(row=0, column=idx, padx=2, pady=2)
+				self.age_buttons.append((btn, color_hex, idx))
+			self.age_frame.pack(fill='x', pady=(0,2))
+
+		# --- Primary groups: two titled frames (Static / Motion) ---
+		self.primary_static_frame = tk.LabelFrame(self.buttons_frame, text='Primary — Static')
+		self.primary_motion_frame = tk.LabelFrame(self.buttons_frame, text='Primary — Motion')
+		self.primary_static_frame.pack(fill='x', pady=(0,2))
+		self.primary_motion_frame.pack(fill='x', pady=(0,2))
+
+		static_pos = 0
+		motion_pos = 0
+		for idx, name in enumerate(primary_classes):
+			if name == '0':
+				continue
+			color_hex = None
+			if idx < len(primary_colors):
+				bgr = primary_colors[idx]
+				color_hex = '#%02x%02x%02x' % (bgr[2], bgr[1], bgr[0])
+			key = primary_classes_info[idx][0] if idx < len(primary_classes_info) else ''
+			label = "{} ({})".format(name, key) if key else name
+			if idx < n_static:
+				parent = self.primary_static_frame
+				grid_row, grid_col = static_pos // BUTTONS_PER_ROW, static_pos % BUTTONS_PER_ROW
+				static_pos += 1
+			else:
+				parent = self.primary_motion_frame
+				grid_row, grid_col = motion_pos // BUTTONS_PER_ROW, motion_pos % BUTTONS_PER_ROW
+				motion_pos += 1
+			btn = tk.Button(parent, text=label, width=12, relief='raised',
+							command=lambda i=idx: self.select_primary(i))
+			btn.grid(row=grid_row, column=grid_col, padx=2, pady=2)
+			self.primary_buttons.append((btn, color_hex, idx))
+
+		# Hide empty primary group frames
+		if static_pos == 0:
+			self.primary_static_frame.pack_forget()
+		if motion_pos == 0:
+			self.primary_motion_frame.pack_forget()
+
+		# --- Secondary group: one titled frame, buttons pre-created, shown on demand ---
+		self.secondary_frame = tk.LabelFrame(self.buttons_frame, text='Secondary (optional)')
+		if hierarchical_mode:
+			for idx, name in enumerate(secondary_classes):
+				color_hex = None
+				if idx < len(secondary_colors):
+					bgr = secondary_colors[idx]
+					color_hex = '#%02x%02x%02x' % (bgr[2], bgr[1], bgr[0])
+				key = secondary_classes_info[idx][0] if idx < len(secondary_classes_info) else ''
+				label = "{} ({})".format(name, key) if key else name
+				btn = tk.Button(self.secondary_frame, text=label, width=12, relief='raised',
+								command=lambda i=idx: self.select_secondary(i))
+				# Pre-created but not gridded; refresh_secondary_buttons() shows the allowed subset.
+				self.secondary_buttons.append((btn, color_hex, idx))
+				# Explicit "none" option (pool index -2). Shown first for eligible primaries;
+				# selected by default so untouched eligible boxes become __none__ negatives.
+			none_btn = tk.Button(self.secondary_frame, text="none (n)", width=12, relief='raised',
+								 command=self.select_none)
+			self.secondary_buttons.append((none_btn, None, NONE_SEC))
+
 	def select_species(self, idx):
-		"""Espèce (model 0): always-valid sticky selection - takes effect on
-		selected/pending boxes immediately, independent of primary/secondary state."""
-		global active_species
+		"""Espèce (model 0): switch the whole annotation context to another species.
+
+		Primary/secondary/age indices only mean something inside ONE species'
+		ethogram, and save_annotation() writes into the active species' folders,
+		so a frame is annotated for a single species. Switching therefore reloads
+		the ethogram, the models and the annotation index, and rebuilds the class
+		buttons. It is refused while the frame holds boxes: re-reading their class
+		indices in the new ethogram would silently mislabel them."""
+		global active_species, active_primary, active_secondary, active_age
+		global annotation_index
+		if idx == active_species:
+			return
+		if boxes:
+			self.status_label.config(
+				text="Enregistrez ou effacez les boîtes de cette image avant de changer d'espèce.")
+			return
 		active_species = idx
-		self._apply_classes_to_selected_boxes()
+		_load_ethogram_globals(species_list[idx])
+		_load_models_for_active_species()
+		annotation_index = _build_annotation_index()
+		active_age = 0 if age_classes else -1
+		active_primary = next((i for i, name in enumerate(primary_classes) if name != '0'), 0)
+		active_secondary = default_secondary_for(active_primary)
+		for frame in (self.age_frame, self.primary_static_frame,
+					  self.primary_motion_frame, self.secondary_frame):
+			frame.destroy()
+		self._build_ethogram_buttons()
+		self.refresh_secondary_buttons()
 		self.update_button_states()
 		self.redraw()
 
