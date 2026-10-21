@@ -28,7 +28,7 @@ Linux live update"). The pre-rebase state is tagged `herdwise-pre-v1.4.0`.
 | Shared Kalman tracker (ratios of body size) | Used by `tracker_type=kalman` in classify_track and live (the fork's inline copy, which read removed keys, is gone); BoT-SORT stays the default |
 | Tracking thresholds as ratios (`match_distance_ratio`, `centroid_merge_ratio`, `[kalman] *_ratio`) | Adopted; legacy pixel keys converted by `behaveai_config.resolve_tracking_ratios` (median annotated body size); GUI shows/saves ratios |
 | `merge_source_detections` (static/motion merge) | Used by classify_track (with `record_stream_verdict` as `on_match` hook), live, annotation auto-annotate, and mirrored by `BehaveAI_evaluate_detection` |
-| OBB detection in classify_track / live | Kept; detection reads `static_label_classes`/`motion_label_classes` (cross-stream training); SAHI refused in oriented mode |
+| OBB detection in classify_track / live | Kept; detection reads `static_label_classes`/`motion_label_classes` (cross-stream training); oriented tiled inference via `BehaveAI_tiling.obb_tiled_predict` (SAHI library kept for boxes) |
 | OBB tracking | BoT-SORT/ByteTrack fed `xywhr` (rotated IoU) |
 | OBB crops for secondary / species / age | Masked rotated crop everywhere (classify_track, annotation, inspector, Regenerate recrop) |
 | Orientation (head/tail) classifiers, `ORNT_TRAIN_KWARGS` | Trained through the fork's training subprocess (`extra_train_kwargs` -> `train_overrides`), inside the `__main__` guard |
@@ -38,16 +38,17 @@ Linux live update"). The pre-rebase state is tagged `herdwise-pre-v1.4.0`.
 | `regenerate_crops_for_frame` | Limited to orientation crops (secondary crops are rebuilt by `--recrop` in the pooled layout) |
 | Frame-window fix `(base_N - 1) * step + 1` | Applied to `behaveai_frame_cache.py` (the image shown for frame f was f - frame_skip when frame_skip > 0) |
 | Settings GUI: box shape, OBB classifier options, ratio fields | Integrated in the fork's tabs (help lines, counters) |
-| Two-colour label segments, outward-nudged secondary outline | Box mode uses the fork's shared renderer (`behaveai_render`) instead; oriented mode keeps upstream's look |
+| Two-colour label segments, outward-nudged secondary outline | Both shapes use the fork's shared renderer (`behaveai_render`) |
 | Linux launcher / live update | Kept as is |
 
 ## Fork tools and oriented boxes
 
 | Tool | Oriented support |
 |---|---|
-| `BehaveAI_tiling.py` / SAHI | Refused with an explicit error (axis-aligned only) |
+| `BehaveAI_tiling.py` / SAHI | Oriented: whole OBBs kept, cut ones greyed (E-a); inference drops interior-border boxes and merges with oriented NMS (I-b); 1280/0.2 default |
 | `BehaveAI_augmentation.py` | Flips transform the 4 corners (convention kept); shear stays refused for both shapes |
-| `BehaveAI_evaluate_detection.py` | GT and OBB predictions scored on their envelopes |
+| `BehaveAI_evaluate_detection.py` | Matched on polygon IoU; envelope IoU, angle and length errors reported alongside |
+| `BehaveAI_evaluate_tracking.py` | `--oriented`: corner GT, rotated-IoU similarity in TrackEval |
 | `BehaveAI_mine_frames.py`, `BehaveAI_bootstrap_species.py` | Oriented labels read as envelopes |
 | `behaveai_drone/horizon_geometry.py` | Uses the true head-tail `length` column for the ground-plane fit |
 | Stitching, drone correction, metric geometry, activity budget, complex features | Read the tracking CSV by column name; oriented columns (`angle_deg`, `width`, `length`) are appended after the existing ones |
@@ -62,7 +63,8 @@ Linux live update"). The pre-rebase state is tagged `herdwise-pre-v1.4.0`.
 
 ## Known limits
 
-- SAHI tiling is axis-aligned only.
-- Oriented boxes are evaluated (detection) and matched (MOT ground truth) on their
-  axis-aligned envelopes.
+- Oriented tiled inference cannot recover an animal longer than the tile overlap
+  unless `sahi_perform_standard_pred` adds the whole-frame pass.
+- The oriented ground-truth annotation tool is not chosen yet (protocol in the
+  features document, §7A.2b).
 - Reannotating the horse dataset with oriented boxes is a separate task.
