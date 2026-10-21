@@ -14,6 +14,19 @@ It reads a YOLO data.yaml (train/val image dirs + nc/names), tiles every image,
 and writes a parallel tiled dataset (`<src>_tiled/`) plus a tiled data.yaml that
 `maybe_retrain` can train on directly.
 
+Oriented (OBB) labels use a different rule, chosen so the detector never
+learns a box that is not a whole animal (option "E-a", see
+BehaveAI_features_and_settings.md section 6.4b):
+  * an OBB whose 4 corners all lie inside the tile is kept, corners shifted
+    into tile coordinates -- never clipped, because a clipped rotated box is no
+    longer the rectangle of the animal and teaches a wrong length and angle;
+  * an OBB cut by the tile border is dropped AND its visible part is painted
+    the YOLO letterbox grey (114), so the half-horse left in the pixels is not
+    taught as background either. Pixels of a kept animal overlapping it are
+    restored, so masking never eats into a box that is still labelled.
+With tile overlap larger than the biggest animal, every animal is whole in at
+least one tile, so dropping the cut copies loses no instance.
+
 Usage as a library:
     tiled_yaml = tile_dataset(src_yaml, slice_h=640, slice_w=640,
                               overlap_h=0.2, overlap_w=0.2)
@@ -62,7 +75,8 @@ def _labels_path_for(image_path):
 
 
 def _read_labels(label_path):
-	"""Return list of (cls, cx, cy, w, h) in normalised coords, or []."""
+	"""Return list of (cls, cx, cy, w, h) for axis-aligned labels, or
+	(cls, x1, y1, x2, y2, x3, y3, x4, y4) for oriented ones, normalised."""
 	out = []
 	if not label_path or not os.path.exists(label_path):
 		return out
@@ -71,12 +85,10 @@ def _read_labels(label_path):
 			p = line.split()
 			if len(p) < 5:
 				continue
-			if len(p) >= 9:
-				# Tiles crop axis-aligned boxes; clipping rotated boxes at tile edges is
-				# not implemented, and SAHI is switched off for box_shape = oriented.
-				raise ValueError(f"{label_path}: oriented (OBB) labels cannot be tiled - "
-								 f"SAHI tiling only supports box_shape = boxes")
 			try:
+				if len(p) >= 9:
+					out.append((int(float(p[0])),) + tuple(float(v) for v in p[1:9]))
+					continue
 				out.append((int(float(p[0])), float(p[1]), float(p[2]), float(p[3]), float(p[4])))
 			except ValueError:
 				continue
@@ -119,6 +131,46 @@ def _remap_labels(labels, W, H, x0, y0, tw, th, min_visibility):
 	return lines
 
 
+MASK_GREY = 114   # Ultralytics letterbox fill: the "no content" value YOLO already knows
+
+
+def _remap_obb(labels, W, H, x0, y0, tw, th):
+	"""E-a remap of oriented labels into one tile.
+
+	Returns (lines, cut_polys, kept_polys): tile-normalised label lines for OBBs
+	wholly inside the tile, and the tile-pixel polygons of the OBBs cut by its
+	border (to grey out) and of the kept ones (to protect from that masking)."""
+	lines, cut, kept = [], [], []
+	for lab in labels:
+		if len(lab) != 9:
+			continue
+		cls = lab[0]
+		pts = [((lab[1 + 2 * i] * W) - x0, (lab[2 + 2 * i] * H) - y0) for i in range(4)]
+		xs = [q[0] for q in pts]; ys = [q[1] for q in pts]
+		if max(xs) <= 0 or max(ys) <= 0 or min(xs) >= tw or min(ys) >= th:
+			continue   # entirely outside this tile
+		poly = np.array(pts, dtype=np.float32)
+		if min(xs) >= 0 and min(ys) >= 0 and max(xs) <= tw and max(ys) <= th:
+			kept.append(poly)
+			lines.append(f"{cls} " + " ".join(f"{q[0] / tw:.6f} {q[1] / th:.6f}" for q in pts))
+		else:
+			cut.append(poly)
+	return lines, cut, kept
+
+
+def _mask_cut_animals(tile, cut, kept):
+	"""Paint the cut OBBs grey, except where a kept OBB overlaps them."""
+	if not cut:
+		return tile
+	mask = np.zeros(tile.shape[:2], dtype=np.uint8)
+	cv2.fillPoly(mask, [np.round(c).astype(np.int32) for c in cut], 255)
+	if kept:
+		cv2.fillPoly(mask, [np.round(k).astype(np.int32) for k in kept], 0)
+	tile = tile.copy()
+	tile[mask > 0] = MASK_GREY
+	return tile
+
+
 def _tile_one_split(img_dir, out_img_dir, out_lbl_dir, slice_h, slice_w,
 					overlap_h, overlap_w, min_visibility, keep_empty, limit):
 	os.makedirs(out_img_dir, exist_ok=True)
@@ -142,7 +194,12 @@ def _tile_one_split(img_dir, out_img_dir, out_lbl_dir, slice_h, slice_w,
 				tw = min(slice_w, W)
 				th = min(slice_h, H)
 				tile = img[y0:y0 + th, x0:x0 + tw]
-				lines = _remap_labels(labels, W, H, x0, y0, tw, th, min_visibility)
+				aa = [lab for lab in labels if len(lab) == 5]
+				lines = _remap_labels(aa, W, H, x0, y0, tw, th, min_visibility)
+				if len(aa) != len(labels):
+					obb_lines, cut, kept = _remap_obb(labels, W, H, x0, y0, tw, th)
+					lines += obb_lines
+					tile = _mask_cut_animals(tile, cut, kept)
 				n_tiles += 1
 				if not lines and not keep_empty:
 					continue
@@ -152,6 +209,60 @@ def _tile_one_split(img_dir, out_img_dir, out_lbl_dir, slice_h, slice_w,
 					f.write('\n'.join(lines) + ('\n' if lines else ''))
 				n_kept += 1
 	return len(images), n_tiles, n_kept
+
+
+def obb_tiled_predict(model, image, slice_h, slice_w, overlap_h, overlap_w,
+					  conf, nms_iou, standard_pred=False, edge_px=2):
+	"""Tiled inference for an ORIENTED detector (option "I-b").
+
+	SAHI cannot be used here: it accepts OBB predictions but merges them on their
+	axis-aligned envelope, and two horses standing side by side at 45 degrees have
+	heavily overlapping envelopes, so the envelope NMS deletes one of them. This
+	re-implements the three steps SAHI performs, in oriented form:
+	  1. slice the frame into the SAME tiles BehaveAI_tiling cut the training set
+	     into (same origins function), and predict them as one batch;
+	  2. drop every box touching an interior tile border -- the training tiles
+	     taught the model that a cut animal is not an animal (E-a masking), and a
+	     cut copy of a horse would be a wrong, shorter rectangle; with overlap
+	     larger than the biggest animal the whole copy exists in a neighbour tile;
+	  3. shift corners to full-frame pixels and merge the overlap duplicates with
+	     oriented NMS on the exact rotated IoU (box_geometry.nms_oriented).
+	Returns a list of (class_idx, conf, corners) with corners in full-frame pixels,
+	in Ultralytics order (the caller rebuilds head/tail/width from xywhr-free
+	corners via minAreaRect)."""
+	import box_geometry as bg
+	H, W = image.shape[:2]
+	th, tw = min(slice_h, H), min(slice_w, W)
+	origins = [(x0, y0) for y0 in _slice_origins(H, slice_h, overlap_h)
+			   for x0 in _slice_origins(W, slice_w, overlap_w)]
+	tiles = [image[y0:y0 + th, x0:x0 + tw] for x0, y0 in origins]
+	items = []
+	results = model.predict(tiles, conf=conf, imgsz=max(slice_h, slice_w), verbose=False)
+	for (x0, y0), r in zip(origins, results):
+		if r.obb is None:
+			continue
+		# a border is "interior" when the tile does not end at the frame edge there
+		left_in, top_in = x0 > 0, y0 > 0
+		right_in, bottom_in = x0 + tw < W, y0 + th < H
+		for b in r.obb:
+			pts = b.xyxyxyxy[0].tolist()
+			xs = [q[0] for q in pts]; ys = [q[1] for q in pts]
+			if ((left_in and min(xs) <= edge_px) or (top_in and min(ys) <= edge_px)
+					or (right_in and max(xs) >= tw - edge_px)
+					or (bottom_in and max(ys) >= th - edge_px)):
+				continue
+			items.append((int(b.cls[0]), float(b.conf[0]),
+						  [(q[0] + x0, q[1] + y0) for q in pts]))
+	if standard_pred:
+		# optional whole-frame pass: recovers an animal larger than the overlap,
+		# which is cut in every tile and therefore dropped above
+		r = model.predict(image, conf=conf, verbose=False)[0]
+		if r.obb is not None:
+			for b in r.obb:
+				items.append((int(b.cls[0]), float(b.conf[0]),
+							  [tuple(q) for q in b.xyxyxyxy[0].tolist()]))
+	return bg.nms_oriented(items, get_corners=lambda it: it[2],
+						   get_conf=lambda it: it[1], iou_thresh=nms_iou)
 
 
 def tile_dataset(src_yaml, out_dir=None, slice_h=640, slice_w=640,

@@ -179,6 +179,18 @@ def sahi_detect(sahi_model, image, class_names, source,
 	return dets
 
 
+from BehaveAI_tiling import obb_tiled_predict
+
+
+def obb_items_from_result(result):
+	"""Whole-frame counterpart of obb_tiled_predict: (class_idx, conf, corners)."""
+	obb = result.obb
+	if obb is None:
+		return []
+	return [(int(b.cls[0]), float(b.conf[0]), [tuple(q) for q in b.xyxyxyxy[0].tolist()])
+			for b in obb]
+
+
 def record_stream_verdict(md, det):
 	"""Keep the best verdict of EACH stream on a merged detection.
 
@@ -569,8 +581,14 @@ try:
 	# tracking); SAHI only changes HOW the frame is fed to the detector.
 	sahi_enabled_static = config['DEFAULT'].get('sahi_enabled_static', 'false').lower() == 'true'
 	sahi_enabled_motion = config['DEFAULT'].get('sahi_enabled_motion', 'false').lower() == 'true'
-	sahi_slice_height = int(config['DEFAULT'].get('sahi_slice_height', '640'))
-	sahi_slice_width = int(config['DEFAULT'].get('sahi_slice_width', '640'))
+	# Oriented projects default to 1280px tiles: with 0.2 overlap (256px, above
+	# the p99 horse length of 257px) 99.88% of the HERDWISE boxes are whole in at
+	# least one tile, against 97.71% at 640/0.2, and a 4K frame needs 8 tiles
+	# instead of 32. See BehaveAI_features_and_settings.md section 6.4b.
+	_oriented_cfg = config['DEFAULT'].get('box_shape', 'boxes').lower() == 'oriented'
+	_sahi_default_slice = '1280' if _oriented_cfg else '640'
+	sahi_slice_height = int(config['DEFAULT'].get('sahi_slice_height', _sahi_default_slice))
+	sahi_slice_width = int(config['DEFAULT'].get('sahi_slice_width', _sahi_default_slice))
 	sahi_overlap_height_ratio = float(config['DEFAULT'].get('sahi_overlap_height_ratio', '0.2'))
 	sahi_overlap_width_ratio = float(config['DEFAULT'].get('sahi_overlap_width_ratio', '0.2'))
 	sahi_postprocess_type = config['DEFAULT'].get('sahi_postprocess_type', 'NMS')
@@ -579,14 +597,9 @@ try:
 	sahi_perform_standard_pred = config['DEFAULT'].get('sahi_perform_standard_pred', 'false').lower() == 'true'
 	sahi_min_dim_factor = float(config['DEFAULT'].get('sahi_min_dim_factor', '1.5'))
 
-	# SAHI slicing and BehaveAI_tiling.py work on axis-aligned boxes only; a tiled
-	# oriented model would be trained on wrong labels, so refuse rather than guess -
-	# before the *_tiled redirect below, so training and inference both stay whole-frame.
-	if (config['DEFAULT'].get('box_shape', 'boxes').lower() == 'oriented'
-			and (sahi_enabled_static or sahi_enabled_motion)):
-		print("SAHI sliced inference is not supported with box_shape = oriented; "
-			  "using whole-frame detection (sahi_enabled_static/motion ignored).")
-		sahi_enabled_static = sahi_enabled_motion = False
+	# Oriented projects do not go through the SAHI library (it merges OBBs on their
+	# envelope): the same sahi_* switches drive obb_tiled_predict instead, and
+	# BehaveAI_tiling cuts the training set with the matching E-a rule.
 
 	# SAHI mode is a coherent train+infer switch: when a stream is tiled, its
 	# detector is retrained on the sliced dataset AND inference loads that tiled
@@ -1330,9 +1343,13 @@ if __name__ == '__main__':
 		if (sahi_enabled_static or sahi_enabled_motion) and not _sahi_worth_it:
 			print(f"SAHI: frame {w}x{h} not larger than tile x {sahi_min_dim_factor:g}"
 				  f" — tiling skipped, using whole-frame detection.")
-		if sahi_enabled_static and _sahi_worth_it and static_label_classes:
+		# Oriented: tiling is done by obb_tiled_predict on the YOLO model itself,
+		# so only a flag is needed per stream.
+		obb_tiled_static = bool(oriented and sahi_enabled_static and _sahi_worth_it and static_label_classes)
+		obb_tiled_motion = bool(oriented and sahi_enabled_motion and _sahi_worth_it and motion_label_classes)
+		if sahi_enabled_static and _sahi_worth_it and static_label_classes and not oriented:
 			sahi_model_static = build_sahi_model(model_static, primary_conf_thresh)
-		if sahi_enabled_motion and _sahi_worth_it and motion_label_classes:
+		if sahi_enabled_motion and _sahi_worth_it and motion_label_classes and not oriented:
 			sahi_model_motion = build_sahi_model(model_motion, primary_conf_thresh)
 
 		
@@ -1462,17 +1479,23 @@ if __name__ == '__main__':
 							sahi_postprocess_type, sahi_postprocess_match_metric,
 							sahi_postprocess_match_threshold, sahi_perform_standard_pred))
 					else:
-						results_static = model_static.predict(frame, conf=primary_conf_thresh, verbose=False)
 						if oriented:
-							obb = results_static[0].obb
-							if obb is not None:
-								for obb_box in obb:
-									class_idx = int(obb_box.cls[0])
+							if obb_tiled_static:
+								obb_items = obb_tiled_predict(
+									model_static, frame, sahi_slice_height, sahi_slice_width,
+									sahi_overlap_height_ratio, sahi_overlap_width_ratio,
+									primary_conf_thresh, sahi_postprocess_match_threshold,
+									sahi_perform_standard_pred)
+							else:
+								obb_items = obb_items_from_result(
+									model_static.predict(frame, conf=primary_conf_thresh, verbose=False)[0])
+							if obb_items:
+								for class_idx, conf, obb_corners in obb_items:
 									class_name = static_label_classes[class_idx]
-									conf = float(obb_box.conf[0])
-									coords = tuple(map(int, obb_box.xyxy[0].tolist()))
-									cx_, cy_, bw_, bh_, angle_ = [float(v) for v in obb_box.xywhr[0]]
-									head, tail, width = bg.head_tail_width_from_xywhr_rad(cx_, cy_, bw_, bh_, angle_)
+									_xs = [q[0] for q in obb_corners]; _ys = [q[1] for q in obb_corners]
+									coords = (int(min(_xs)), int(min(_ys)), int(max(_xs)), int(max(_ys)))
+									(cx_, cy_), (bw_, bh_), _ang = cv2.minAreaRect(np.array(obb_corners, dtype=np.float32))
+									head, tail, width = bg.head_tail_width_from_xywhr_rad(cx_, cy_, bw_, bh_, math.radians(_ang))
 									head, tail, width = _disambiguate_head_tail(frame, head, tail, width, class_name, is_motion=False)
 									all_detections.append({
 										'coords': coords,
@@ -1484,6 +1507,7 @@ if __name__ == '__main__':
 										'head': head, 'tail': tail, 'width': width,
 									})
 						else:
+							results_static = model_static.predict(frame, conf=primary_conf_thresh, verbose=False)
 							for box in results_static[0].boxes:
 								coords = tuple(map(int, box.xyxy[0].tolist()))
 								class_idx = int(box.cls[0])
@@ -1508,17 +1532,23 @@ if __name__ == '__main__':
 							sahi_postprocess_type, sahi_postprocess_match_metric,
 							sahi_postprocess_match_threshold, sahi_perform_standard_pred))
 					else:
-						results_motion = model_motion.predict(motion_image, conf=primary_conf_thresh, verbose=False)
 						if oriented:
-							obb = results_motion[0].obb
-							if obb is not None:
-								for obb_box in obb:
-									class_idx = int(obb_box.cls[0])
+							if obb_tiled_motion:
+								obb_items = obb_tiled_predict(
+									model_motion, motion_image, sahi_slice_height, sahi_slice_width,
+									sahi_overlap_height_ratio, sahi_overlap_width_ratio,
+									primary_conf_thresh, sahi_postprocess_match_threshold,
+									sahi_perform_standard_pred)
+							else:
+								obb_items = obb_items_from_result(
+									model_motion.predict(motion_image, conf=primary_conf_thresh, verbose=False)[0])
+							if obb_items:
+								for class_idx, conf, obb_corners in obb_items:
 									class_name = motion_label_classes[class_idx]
-									conf = float(obb_box.conf[0])
-									coords = tuple(map(int, obb_box.xyxy[0].tolist()))
-									cx_, cy_, bw_, bh_, angle_ = [float(v) for v in obb_box.xywhr[0]]
-									head, tail, width = bg.head_tail_width_from_xywhr_rad(cx_, cy_, bw_, bh_, angle_)
+									_xs = [q[0] for q in obb_corners]; _ys = [q[1] for q in obb_corners]
+									coords = (int(min(_xs)), int(min(_ys)), int(max(_xs)), int(max(_ys)))
+									(cx_, cy_), (bw_, bh_), _ang = cv2.minAreaRect(np.array(obb_corners, dtype=np.float32))
+									head, tail, width = bg.head_tail_width_from_xywhr_rad(cx_, cy_, bw_, bh_, math.radians(_ang))
 									head, tail, width = _disambiguate_head_tail(motion_image, head, tail, width, class_name, is_motion=True)
 									all_detections.append({
 										'coords': coords,
@@ -1530,6 +1560,7 @@ if __name__ == '__main__':
 										'head': head, 'tail': tail, 'width': width,
 									})
 						else:
+							results_motion = model_motion.predict(motion_image, conf=primary_conf_thresh, verbose=False)
 							for box in results_motion[0].boxes:
 								coords = tuple(map(int, box.xyxy[0].tolist()))
 								class_idx = int(box.cls[0])
