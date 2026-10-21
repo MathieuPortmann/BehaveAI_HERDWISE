@@ -18,6 +18,8 @@ from collections import deque
 import platform
 import subprocess
 import box_geometry as bg
+import math
+from behaveai_render import load_render_style, draw_oriented_detection
 from kalman_tracker import KalmanTracker
 
 
@@ -280,6 +282,7 @@ try:
 	merge_aware = config['DEFAULT'].get('merge_aware','true').lower() == 'true'
 	line_thickness = int(config['DEFAULT'].get('line_thickness','1'))
 	font_size = float(config['DEFAULT'].get('font_size','0.5'))
+	render_style = load_render_style(config)
 	frame_skip = int(config['DEFAULT'].get('frame_skip','0'))
 
 	process_noise_pos_ratio = _tracking_ratios['process_noise_pos_ratio']
@@ -938,28 +941,22 @@ class CameraProcessor:
 				secondary_col = (255,255,255)
 				if oriented and det.get('head') is not None:
 					corners = bg.corners_from_head_tail_width(det['head'], det['tail'], det['width'])
+					obb_len = math.hypot(det['head'][0] - det['tail'][0], det['head'][1] - det['tail'][1])
+					secondary_cls = ''
 					if hierarchical_mode:
-						secondary_cls = ''
 						if sm_class and sm_class != primary_cls:
 							secondary_cls = sm_class; secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
 						if ss_class and ss_class != primary_cls:
 							secondary_cls = ss_class; secondary_col = secondary_colors[secondary_classes.index(secondary_cls)]
-						if primary_cls in ignore_secondary:
-							label = f"{tid} {primary_cls.upper()}"
-							bg.draw_oriented_box(frame, corners, det['head'], primary_col, thickness=line_thickness, label=label, label_color=primary_col)
-						else:
-							outer_th = line_thickness + 2
-							outer_corners = bg.inset_corners(corners, -outer_th)
-							cv2.polylines(frame, [np.array(outer_corners, dtype=np.int32)], True, primary_col, outer_th, cv2.LINE_AA)
-							# Secondary box is nudged outward and drawn a shade thicker than a bare
-							# line_thickness so it isn't visually swallowed by the thicker primary ring.
-							inner_th = line_thickness + 1
-							inner_corners = bg.inset_corners(corners, -1)
-							label = [(f"{tid} {primary_cls.upper()} ", primary_col), (secondary_cls, secondary_col)]
-							bg.draw_oriented_box(frame, inner_corners, det['head'], secondary_col, thickness=inner_th, label=label)
+					if hierarchical_mode and primary_cls not in ignore_secondary:
+						label = [(f"{tid} {primary_cls.upper()} ", primary_col), (secondary_cls, secondary_col)]
+						draw_oriented_detection(frame, corners, det['head'], obb_len, det['width'], render_style,
+												primary_color=primary_col, secondary_color=secondary_col,
+												label=label, hierarchical=True)
 					else:
-						label = f"{tid} {primary_cls}"
-						bg.draw_oriented_box(frame, corners, det['head'], primary_col, thickness=line_thickness, label=label, label_color=primary_col)
+						label = f"{tid} {primary_cls.upper() if hierarchical_mode else primary_cls}"
+						draw_oriented_detection(frame, corners, det['head'], obb_len, det['width'], render_style,
+												primary_color=primary_col, label=label)
 				else:
 					if hierarchical_mode:
 						secondary_cls = ''

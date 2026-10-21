@@ -68,7 +68,9 @@ IMG_EXTS = ('.jpg', '.jpeg', '.png', '.bmp')
 # ---------------------------------------------------------------------------
 
 def read_yolo_label(path, class_names):
-	"""Read a YOLO label file -> list of (class_name, (x1,y1,x2,y2) normalized).
+	"""Read a YOLO label file -> list of (class_name, box) normalized, where box
+	is (x1,y1,x2,y2) for an axis-aligned label and the 8 corner values for an
+	oriented one (kept whole so it is scored by polygon IoU, not its envelope).
 	Missing/empty files yield an empty list."""
 	out = []
 	if not path or not os.path.exists(path):
@@ -81,11 +83,7 @@ def read_yolo_label(path, class_names):
 			try:
 				ci = int(float(p[0]))
 				if len(p) >= 9:
-					# oriented label: scored on its axis-aligned envelope, like the
-					# envelope the pipeline matches and merges on
-					xs = [float(v) for v in p[1:9:2]]
-					ys = [float(v) for v in p[2:9:2]]
-					box = (min(xs), min(ys), max(xs), max(ys))
+					box = tuple(float(v) for v in p[1:9])
 				else:
 					box = ec.yolo_to_xyxy(float(p[1]), float(p[2]), float(p[3]), float(p[4]))
 			except ValueError:
@@ -102,13 +100,17 @@ def predict_stream(model, img_path, conf, class_names):
 	r = res[0]
 	h, w = r.orig_shape
 	dets = []
-	boxes = r.obb if getattr(r, 'obb', None) is not None else r.boxes   # OBB model: envelope
+	oriented = getattr(r, 'obb', None) is not None
+	boxes = r.obb if oriented else r.boxes
 	for box in boxes:
 		x1, y1, x2, y2 = box.xyxy[0].tolist()
 		ci = int(box.cls[0])
 		name = class_names[ci] if 0 <= ci < len(class_names) else str(ci)
+		coords = (x1 / w, y1 / h, x2 / w, y2 / h)
 		dets.append({
-			'coords': (x1 / w, y1 / h, x2 / w, y2 / h),
+			'coords': coords,   # envelope: what the merge replica reasons on
+			# scored shape: the polygon itself for an OBB model
+			'shape': tuple(box.xyxyxyxyn[0].flatten().tolist()) if oriented else coords,
 			'primary_conf': float(box.conf[0]),
 			'primary_class': name,
 		})
@@ -145,6 +147,7 @@ def predict_stream_sahi(sahi_model, img_path, class_names, sahi_cfg):
 		ci = int(op.category.id)
 		dets.append({
 			'coords': (x1 / w, y1 / h, x2 / w, y2 / h),
+			'shape': (x1 / w, y1 / h, x2 / w, y2 / h),
 			'primary_conf': float(op.score.value),
 			'primary_class': class_names[ci] if 0 <= ci < len(class_names) else str(ci),
 		})
@@ -218,7 +221,8 @@ def merge_detections(dets, centroid_thresh, iou_thresh, dominant_source,
 				break
 		if not matched:
 			merged.append({
-				'coords': det['coords'], 'centroid': (cx, cy),
+				'coords': det['coords'], 'shape': det.get('shape', det['coords']),
+				'centroid': (cx, cy),
 				'primary_conf': det['primary_conf'],
 				'primary_class': det['primary_class'], 'source': det['source'],
 			})
@@ -228,6 +232,7 @@ def merge_detections(dets, centroid_thresh, iou_thresh, dominant_source,
 def _take(md, det, cx, cy):
 	"""md adopts det's box/class/conf/source (the merge 'winner' branch)."""
 	md['coords'] = det['coords']
+	md['shape'] = det.get('shape', det['coords'])
 	md['centroid'] = (cx, cy)
 	md['primary_conf'] = det['primary_conf']
 	md['primary_class'] = det['primary_class']
@@ -262,7 +267,8 @@ def gather_frames(project_dir, stream, keep_stem):
 
 
 def _boxes(dets):
-	return [d['coords'] for d in dets]
+	"""Scored shape of each detection: the polygon for OBB, else the box."""
+	return [d.get('shape', d['coords']) for d in dets]
 
 
 # ---------------------------------------------------------------------------
@@ -372,7 +378,7 @@ def main():
 
 	# Accumulators
 	variants = ('static', 'motion', 'merged')
-	det = {v: {'tp': 0, 'fp': 0, 'fn': 0, 'scored': []} for v in variants}
+	det = {v: {'tp': 0, 'fp': 0, 'fn': 0, 'scored': [], 'geom': []} for v in variants}
 	n_gt_union = 0
 	# per-stream classification confusion: {(gt_class, pred_class): count}
 	cls_conf = {'static': {}, 'motion': {}}
@@ -385,7 +391,8 @@ def main():
 
 		static_gt = read_yolo_label(s_entry['label'], static_classes) if s_entry else []
 		motion_gt = read_yolo_label(m_entry['label'], motion_classes) if m_entry else []
-		gt_union = ec.dedup_boxes([b for _, b in static_gt] + [b for _, b in motion_gt], thr=a.iou)
+		gt_union = ec.dedup_boxes([b for _, b in static_gt] + [b for _, b in motion_gt],
+								  thr=a.iou, iou_fn=ec.iou_any)
 
 		static_dets = []
 		ref_w = ref_h = None
@@ -427,8 +434,10 @@ def main():
 		for v in variants:
 			preds = variant_dets[v]
 			pboxes = _boxes(preds)
-			matches, used_gt, used_pred = ec.greedy_match(gt_union, pboxes, thr=a.iou)
+			matches, used_gt, used_pred = ec.greedy_match(gt_union, pboxes, thr=a.iou,
+														  iou_fn=ec.iou_any)
 			det[v]['tp'] += len(matches)
+			_accumulate_geometry(det[v]['geom'], gt_union, pboxes, matches, _wh)
 			det[v]['fp'] += len(pboxes) - len(used_pred)
 			det[v]['fn'] += len(gt_union) - len(used_gt)
 			for pi, pd in enumerate(preds):
@@ -445,19 +454,46 @@ def main():
 				   variant='tiled' if use_tiled else 'plain')
 
 
+def _accumulate_geometry(out, gt, pred, matches, frame_wh):
+	"""Per matched pair: (polygon IoU, envelope IoU, angle error mod 180 in deg,
+	relative length error). Only recorded when both boxes are oriented and the
+	frame size is known -- angles are measured in pixels, not normalised units.
+
+	Angle is mod 180 because YOLO-OBB predictions carry no head: Ultralytics
+	returns its corners in its own order, so a 180-degree flip is not an error
+	the detector can be blamed for here."""
+	if not frame_wh:
+		return
+	for gi, pi, v in matches:
+		g, p = gt[gi], pred[pi]
+		if not (ec.is_oriented(g) and ec.is_oriented(p)):
+			continue
+		out.append((v, ec.iou_envelope(g, p),
+					ec.angle_error_deg(g, p, frame_wh, period=180.0),
+					ec.length_error_rel(g, p, frame_wh)))
+
+
 def _accumulate_classification(gt, preds, iou_thr, conf_dict, support):
 	"""Match preds to same-stream GT boxes; record (gt_class, pred_class) pairs.
 	Classification is scored only over matched detections (detection recall is
 	reported separately in the ablation table)."""
 	gt_boxes = [b for _, b in gt]
 	gt_cls = [c for c, _ in gt]
-	pred_boxes = [p['coords'] for p in preds]
-	matches, _, _ = ec.greedy_match(gt_boxes, pred_boxes, thr=iou_thr)
+	pred_boxes = _boxes(preds)
+	matches, _, _ = ec.greedy_match(gt_boxes, pred_boxes, thr=iou_thr, iou_fn=ec.iou_any)
 	for gi, pi, _ in matches:
 		gc = gt_cls[gi]
 		pc = preds[pi]['primary_class']
 		conf_dict[(gc, pc)] = conf_dict.get((gc, pc), 0) + 1
 		support[gc] = support.get(gc, 0) + 1
+
+
+def _median(xs):
+	xs = sorted(xs)
+	n = len(xs)
+	if n == 0:
+		return 0.0
+	return xs[n // 2] if n % 2 else 0.5 * (xs[n // 2 - 1] + xs[n // 2])
 
 
 def _class_metrics(conf_dict, classes):
@@ -511,6 +547,30 @@ def _write_outputs(project_dir, config_path, args, conf_thresh, centroid_merge_r
 							  'precision': round(p, 4), 'recall': round(r, 4),
 							  'f1': round(f1, 4), 'ap': round(ap, 4)})
 	lines.append("")
+	if any(det[v]['geom'] for v in ('static', 'motion', 'merged')):
+		lines.append("Oriented geometry over matched pairs (matching used polygon IoU):")
+		lines.append(f"  {'variant':<10} {'n':>6} {'IoU poly':>9} {'IoU env':>8} "
+					 f"{'angle med':>10} {'angle p90':>10} {'len err med':>12}")
+		for v in ('static', 'motion', 'merged'):
+			g = det[v]['geom']
+			if not g:
+				continue
+			iou_p = _median([x[0] for x in g]); iou_e = _median([x[1] for x in g])
+			ang = sorted(x[2] for x in g)
+			ang_med = _median(ang); ang_p90 = ang[min(len(ang) - 1, int(0.9 * len(ang)))]
+			len_med = _median([x[3] for x in g])
+			lines.append(f"  {v:<10} {len(g):>6} {iou_p:>9.3f} {iou_e:>8.3f} "
+						 f"{ang_med:>9.1f}d {ang_p90:>9.1f}d {len_med:>+11.1%}")
+			for row in ablation_rows:
+				if row['variant'] == v:
+					row.update({'n_geom': len(g), 'iou_poly_med': round(iou_p, 4),
+								'iou_env_med': round(iou_e, 4),
+								'angle_err_med_deg': round(ang_med, 2),
+								'angle_err_p90_deg': round(ang_p90, 2),
+								'len_err_rel_med': round(len_med, 4)})
+		lines.append("  (angle mod 180: YOLO-OBB predictions carry no head; envelope IoU kept")
+		lines.append("   for a like-for-like comparison with an axis-aligned run)")
+		lines.append("")
 
 	by_class_rows = []
 	for stream, classes in (('static', static_classes), ('motion', motion_classes)):
@@ -544,7 +604,10 @@ def _write_outputs(project_dir, config_path, args, conf_thresh, centroid_merge_r
 	with open(os.path.join(eval_dir, names[0]), 'w', encoding='utf-8') as f:
 		f.write(report)
 	with open(os.path.join(eval_dir, names[1]), 'w', newline='', encoding='utf-8') as f:
-		w = csv.DictWriter(f, fieldnames=['variant', 'tp', 'fp', 'fn', 'precision', 'recall', 'f1', 'ap'])
+		w = csv.DictWriter(f, fieldnames=['variant', 'tp', 'fp', 'fn', 'precision', 'recall', 'f1', 'ap',
+										  'n_geom', 'iou_poly_med', 'iou_env_med',
+										  'angle_err_med_deg', 'angle_err_p90_deg',
+										  'len_err_rel_med'])
 		w.writeheader()
 		w.writerows(ablation_rows)
 	with open(os.path.join(eval_dir, names[2]), 'w', newline='', encoding='utf-8') as f:

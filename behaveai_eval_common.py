@@ -90,15 +90,128 @@ def yolo_to_xyxy(cx, cy, w, h):
 	return (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
 
 
-def dedup_boxes(boxes, thr=0.5):
+def dedup_boxes(boxes, thr=0.5, iou_fn=None):
 	"""Collapse near-duplicate boxes (IoU >= thr), keeping the first of each
 	group. Used to build a class-agnostic 'union of animals' ground truth from
-	the two per-stream label sets."""
+	the two per-stream label sets. Boxes may be axis-aligned (4 values) or
+	oriented (8 values); iou_fn defaults to iou_any."""
+	iou_fn = iou_fn or iou_any
 	kept = []
 	for b in boxes:
-		if all(iou_xyxy(b, k) < thr for k in kept):
+		if all(iou_fn(b, k) < thr for k in kept):
 			kept.append(b)
 	return kept
+
+
+# ---------------------------------------------------------------------------
+# Oriented boxes
+#
+# An oriented box is a flat tuple of 8 normalised values (x1,y1,...,x4,y4) in
+# the repo's corner order [head_left, head_right, tail_right, tail_left] (see
+# box_geometry). An axis-aligned box stays a 4-tuple (x1,y1,x2,y2). Every
+# helper below accepts both, so one evaluation loop scores either mode.
+# ---------------------------------------------------------------------------
+
+def is_oriented(b):
+	return len(b) == 8
+
+
+def corners_of(b):
+	"""4 (x, y) corners of either box kind."""
+	if is_oriented(b):
+		return [(b[0], b[1]), (b[2], b[3]), (b[4], b[5]), (b[6], b[7])]
+	x1, y1, x2, y2 = b
+	return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+
+
+def envelope(b):
+	"""Axis-aligned (x1,y1,x2,y2) envelope of either box kind."""
+	if not is_oriented(b):
+		return tuple(b)
+	xs, ys = b[0::2], b[1::2]
+	return (min(xs), min(ys), max(xs), max(ys))
+
+
+def iou_envelope(a, b):
+	"""IoU of the two axis-aligned envelopes -- what the pipeline used to score
+	OBB with, kept so BB and OBB runs stay comparable on the same footing."""
+	return iou_xyxy(envelope(a), envelope(b))
+
+
+# Normalised areas of small animals are ~1e-4; cv2 works in float32, so polygons
+# are scaled up before intersecting. IoU is a ratio of areas, so the scale (and
+# the independent x/y normalisation) cancels out exactly.
+_POLY_SCALE = 1e4
+
+
+def iou_polygon(a, b):
+	"""Exact polygon IoU of two convex quadrilaterals (cv2.intersectConvexConvex).
+
+	Chosen over probiou (the Gaussian approximation Ultralytics uses for its
+	OBB NMS) because an evaluation metric must measure the overlap of the actual
+	boxes, not a smooth surrogate tuned for differentiability."""
+	import cv2
+	pa = (np.asarray(corners_of(a), dtype=np.float64) * _POLY_SCALE).astype(np.float32)
+	pb = (np.asarray(corners_of(b), dtype=np.float64) * _POLY_SCALE).astype(np.float32)
+	# intersectConvexConvex needs a consistent orientation
+	pa = cv2.convexHull(pa)
+	pb = cv2.convexHull(pb)
+	area_a = abs(cv2.contourArea(pa))
+	area_b = abs(cv2.contourArea(pb))
+	if area_a <= 0 or area_b <= 0:
+		return 0.0
+	inter, _ = cv2.intersectConvexConvex(pa, pb)
+	union = area_a + area_b - inter
+	return float(inter / union) if union > 0 else 0.0
+
+
+def iou_any(a, b):
+	"""Polygon IoU when either box is oriented, plain IoU otherwise."""
+	if is_oriented(a) or is_oriented(b):
+		return iou_polygon(a, b)
+	return iou_xyxy(a, b)
+
+
+def obb_axis(b, frame_wh):
+	"""(angle_deg, length_px, width_px) of a box in PIXEL space.
+
+	The angle is that of the tail->head axis (corner pairs 0-1 = head side),
+	measured in pixels because normalised coordinates squash angles whenever the
+	frame is not square. For a box without a known head the length axis is the
+	longer side and the angle is only meaningful mod 180."""
+	W, H = frame_wh
+	c = [(x * W, y * H) for x, y in corners_of(b)]
+	head = ((c[0][0] + c[1][0]) / 2, (c[0][1] + c[1][1]) / 2)
+	tail = ((c[2][0] + c[3][0]) / 2, (c[2][1] + c[3][1]) / 2)
+	length = math.hypot(head[0] - tail[0], head[1] - tail[1])
+	width = math.hypot(c[0][0] - c[1][0], c[0][1] - c[1][1])
+	if width > length:
+		# corner order does not put the head on the short side (e.g. raw
+		# Ultralytics corners): fall back to the longer side as the body axis
+		mid01 = ((c[0][0] + c[3][0]) / 2, (c[0][1] + c[3][1]) / 2)
+		mid23 = ((c[1][0] + c[2][0]) / 2, (c[1][1] + c[2][1]) / 2)
+		head, tail = mid23, mid01
+		length, width = width, length
+	angle = math.degrees(math.atan2(head[1] - tail[1], head[0] - tail[0]))
+	return angle, length, width
+
+
+def angle_error_deg(a, b, frame_wh, period=180.0):
+	"""Smallest absolute angle difference between two boxes' body axes.
+
+	period=180 when heads are not known (a box and its 180-degree flip are the
+	same rectangle); period=360 only when both boxes carry a real head, so a
+	head/tail swap counts as the 180-degree error it is."""
+	da = obb_axis(a, frame_wh)[0] - obb_axis(b, frame_wh)[0]
+	d = abs(da) % period
+	return min(d, period - d)
+
+
+def length_error_rel(gt, pred, frame_wh):
+	"""Signed relative body-length error (pred - gt) / gt, in pixel space."""
+	lg = obb_axis(gt, frame_wh)[1]
+	lp = obb_axis(pred, frame_wh)[1]
+	return (lp - lg) / lg if lg > 0 else 0.0
 
 
 # ---------------------------------------------------------------------------

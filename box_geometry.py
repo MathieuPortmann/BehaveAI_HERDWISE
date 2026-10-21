@@ -434,7 +434,8 @@ def _alpha_paste(img, overlay_bgra, x, y):
 	roi[:] = (roi.astype(np.float32) * (1 - alpha) + ov[:, :, :3].astype(np.float32) * alpha).astype(np.uint8)
 
 
-def draw_rotated_text(img, text, anchor, angle_deg, color, align='left', font_scale=0.5, thickness=1, offset=4):
+def draw_rotated_text(img, text, anchor, angle_deg, color, align='left', font_scale=0.5, thickness=1, offset=4,
+					  keep_inside=True):
 	"""Draw `text` rotated to angle_deg, pinning one corner of its (rotated) bounding box to
 	`anchor` - the bottom-most corner if align=='left', the left-most corner if align=='right' -
 	so the label starts exactly at the OBB corner given by label_anchor_and_angle and reads
@@ -485,6 +486,12 @@ def draw_rotated_text(img, text, anchor, angle_deg, color, align='left', font_sc
 	ax, ay = anchor
 	top_left_x = int(ax + nx * offset - pin[0])
 	top_left_y = int(ay + ny * offset - pin[1])
+	if keep_inside:
+		# Slide the label back inside the image when the box sits at the frame edge, rather
+		# than letting _alpha_paste crop it - a cut-off ID is worse than a slightly moved one.
+		h_img, w_img = img.shape[:2]
+		top_left_x = min(max(0, top_left_x), max(0, w_img - new_w))
+		top_left_y = min(max(0, top_left_y), max(0, h_img - new_h))
 	_alpha_paste(img, rotated, top_left_x, top_left_y)
 
 
@@ -504,13 +511,44 @@ def draw_label_with_background(img, segments, x, y, font_scale=0.5, thickness=1,
 	return label_w, label_h
 
 
-def draw_oriented_box(img, corners, head_pt, color, thickness=1, label=None, label_color=None):
+def _halo_px(style, thickness):
+	"""Halo stroke width for `style` (a behaveai_render RenderStyle, or None for no halo).
+	Same rule as behaveai_render.draw_box: a halo too thin to add a whole pixel is skipped."""
+	halo = getattr(style, 'halo_thickness', 0) if style is not None else 0
+	if halo <= 0:
+		return 0
+	halo_th = int(round(thickness + 2 * halo))
+	return halo_th if halo_th > thickness else 0
+
+
+def draw_polygon(img, corners, color, thickness=1, style=None):
+	"""Closed rotated outline, with the render style's dark halo underneath when `style` is
+	given - the oriented twin of behaveai_render.draw_box. Without the halo a thin outline in
+	the same colour as the animal (a bay horse in a brown box) disappears into the coat."""
 	pts = np.array(corners, dtype=np.int32)
-	cv2.polylines(img, [pts], isClosed=True, color=color, thickness=thickness, lineType=cv2.LINE_AA)
-	cv2.circle(img, (int(head_pt[0]), int(head_pt[1])), int(max(3, thickness * 2) * 1.5), color, -1, lineType=cv2.LINE_AA)
+	halo_th = _halo_px(style, thickness)
+	if halo_th:
+		cv2.polylines(img, [pts], True, style.halo_color, halo_th, cv2.LINE_AA)
+	cv2.polylines(img, [pts], True, color, thickness, cv2.LINE_AA)
+
+
+def draw_head_dot(img, head_pt, color, thickness=1, style=None):
+	"""Filled head marker, haloed like the outline so it stays visible on any coat."""
+	c = (int(head_pt[0]), int(head_pt[1]))
+	r = int(max(3, thickness * 2) * 1.5)
+	if _halo_px(style, thickness):
+		cv2.circle(img, c, r + max(1, int(round(style.halo_thickness))), style.halo_color, -1, cv2.LINE_AA)
+	cv2.circle(img, c, r, color, -1, cv2.LINE_AA)
+
+
+def draw_oriented_box(img, corners, head_pt, color, thickness=1, label=None, label_color=None,
+					  style=None, font_scale=0.5, text_thickness=1):
+	draw_polygon(img, corners, color, thickness, style)
+	draw_head_dot(img, head_pt, color, thickness, style)
 	if label:
 		anchor, angle_deg, align = label_anchor_and_angle(corners, head_pt)
-		draw_rotated_text(img, label, anchor, angle_deg, label_color or color, align=align)
+		draw_rotated_text(img, label, anchor, angle_deg, label_color or color, align=align,
+						  font_scale=font_scale, thickness=text_thickness)
 
 
 # --------------------------- cropping ---------------------------

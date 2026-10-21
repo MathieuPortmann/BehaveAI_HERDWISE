@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from behaveai_config import _parse_colors
+import box_geometry as bg
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
@@ -272,6 +273,34 @@ def draw_labeled_detection(img, x1, y1, x2, y2, box_w, box_h, style, *,
     if selected:
         cv2.rectangle(img, (x1 - pad, y1 - pad), (x2 + pad, y2 + pad),
                       SELECTED_COLOR, 1)
+
+
+def draw_oriented_detection(img, corners, head, length, width, style, *,
+                            display_scale=1.0, line_mult=1.0, font_mult=1.0,
+                            primary_color=(255, 255, 255), secondary_color=None,
+                            label='', hierarchical=False):
+    """Oriented twin of draw_labeled_detection: rotated outline(s), head dot and one
+    rotated label line, with the same halo and size-adaptive line/font as the
+    axis-aligned path, so the two box shapes look alike in every tool.
+
+    corners/head are drawing coordinates; length/width are the NATIVE head-tail
+    length and body width that drive adaptive sizing (the oriented counterpart of
+    box_w/box_h). `label` is a string or a list of (text, colour) segments. The
+    label is kept inside the image (see box_geometry.draw_rotated_text)."""
+    font_scale, th = adaptive_font_thickness(
+        style, length, width, display_scale, line_mult, font_mult)
+    text_th = _text_thickness(th)
+    if hierarchical and secondary_color is not None:
+        outer = max(1, th + style.outer_extra)
+        bg.draw_polygon(img, bg.inset_corners(corners, -outer), primary_color, outer, style)
+        bg.draw_polygon(img, corners, secondary_color, th, style)
+    else:
+        bg.draw_polygon(img, corners, primary_color, th, style)
+    bg.draw_head_dot(img, head, primary_color, th, style)
+    if label:
+        anchor, angle_deg, align = bg.label_anchor_and_angle(corners, head)
+        bg.draw_rotated_text(img, label, anchor, angle_deg, primary_color, align=align,
+                             font_scale=font_scale, thickness=text_th)
 
 
 def draw_frame_number(img, text, style, color=(255, 255, 255)):

@@ -1201,10 +1201,10 @@ def _draw_oriented_boxes_on_image(out, xf=None, display_scale=1.0, selected_set=
 		primary_cls = box.get('cls')
 		pad = 3
 		if primary_cls is None or primary_cls < 0 or primary_cls >= len(primary_classes):
-			cv2.polylines(out, [np.array(corners, dtype=np.int32)], True, PENDING_COLOR, th, cv2.LINE_AA)
+			bg.draw_polygon(out, corners, PENDING_COLOR, th, render_style)
 			anchor, angle_deg, align = bg.label_anchor_and_angle(corners, head)
 			bg.draw_rotated_text(out, [(PENDING_TEXT, PENDING_COLOR)], anchor, angle_deg, PENDING_COLOR,
-								 align=align, font_scale=font_scale, thickness=th)
+								 align=align, font_scale=font_scale, thickness=max(1, min(2, round(th / 2))))
 		else:
 			pcol = primary_colors[primary_cls] if primary_cls < len(primary_colors) else (255, 255, 255)
 			conf = box.get('conf', -1)
@@ -1226,8 +1226,8 @@ def _draw_oriented_boxes_on_image(out, xf=None, display_scale=1.0, selected_set=
 			if has_secondary:
 				scol = secondary_colors[sec] if sec < len(secondary_colors) else pcol
 				outer = max(1, th + render_style.outer_extra)
-				cv2.polylines(out, [np.array(bg.inset_corners(corners, -outer), dtype=np.int32)], True, pcol, outer, cv2.LINE_AA)
-				cv2.polylines(out, [np.array(corners, dtype=np.int32)], True, scol, th, cv2.LINE_AA)
+				bg.draw_polygon(out, bg.inset_corners(corners, -outer), pcol, outer, render_style)
+				bg.draw_polygon(out, corners, scol, th, render_style)
 				sec_text = f" {secondary_classes[sec]}"
 				sec_conf = box.get('sec_conf', -1)
 				if sec_conf is not None and sec_conf != -1:
@@ -1235,10 +1235,10 @@ def _draw_oriented_boxes_on_image(out, xf=None, display_scale=1.0, selected_set=
 				label.append((sec_text, scol))
 				pad = outer + 2
 			else:
-				cv2.polylines(out, [np.array(corners, dtype=np.int32)], True, pcol, th, cv2.LINE_AA)
-			cv2.circle(out, (int(head[0]), int(head[1])), int(max(3, th * 2) * 1.5), pcol, -1, cv2.LINE_AA)
+				bg.draw_polygon(out, corners, pcol, th, render_style)
+			bg.draw_head_dot(out, head, pcol, th, render_style)
 			anchor, angle_deg, align = bg.label_anchor_and_angle(corners, head)
-			bg.draw_rotated_text(out, label, anchor, angle_deg, pcol, align=align, font_scale=font_scale, thickness=th)
+			bg.draw_rotated_text(out, label, anchor, angle_deg, pcol, align=align, font_scale=font_scale, thickness=max(1, min(2, round(th / 2))))
 			if is_uncertain is not None and is_uncertain(box):
 				cv2.polylines(out, [np.array(bg.inset_corners(corners, -pad), dtype=np.int32)], True, UNCERTAIN_COLOR, 1, cv2.LINE_AA)
 				pad += 2

@@ -14,6 +14,8 @@ import sys
 from PIL import Image, ImageTk
 from index_annotations import AnnotationIndex
 import box_geometry as bg
+import math
+from behaveai_render import load_render_style, draw_oriented_detection
 from behaveai_config import (
 	load_secondary_config, NONE_LABEL, resolve_project_dir,
 	load_stream_training_config,
@@ -149,6 +151,7 @@ try:
 	rgb_multipliers = [float(x) for x in config['DEFAULT']['rgb_multipliers'].split(',')]
 	line_thickness = int(config['DEFAULT'].get('line_thickness', '1'))
 	font_size = float(config['DEFAULT'].get('font_size', '0.5'))
+	render_style = load_render_style(config)
 	buttons_per_row = int(config['DEFAULT'].get('buttons_per_row', '8'))
 	iou_thresh = float(config['DEFAULT'].get('iou_thresh', '0.95'))
 	motion_blocks_static = config['DEFAULT']['motion_blocks_static'].lower()
@@ -704,6 +707,8 @@ def _draw_oriented_boxes(frame):
 			continue
 		pcol = primary_colors[primary_cls] if primary_cls < len(primary_colors) else (255,255,255)
 		conf = box.get('conf', -1)
+		length = math.hypot(box['head'][0] - box['tail'][0], box['head'][1] - box['tail'][1])
+		draw = dict(display_scale=disp_scale_factor, primary_color=pcol)
 
 		if hierarchical_mode:
 			secondary_cls = box.get('sec_cls', -1)
@@ -714,28 +719,18 @@ def _draw_oriented_boxes(frame):
 				label = f"{primary_classes[primary_cls].upper()}"
 				if conf != -1:
 					label += f' {conf:.2f}'
-				cv2.polylines(frame, [np.array(corners, dtype=np.int32)], True, pcol, line_thickness, cv2.LINE_AA)
+				draw_oriented_detection(frame, corners, head, length, box['width'], render_style, label=label, **draw)
 			else:
-				outer_th = line_thickness + 2
-				outer_corners = bg.inset_corners(corners, -outer_th)
-				cv2.polylines(frame, [np.array(outer_corners, dtype=np.int32)], True, pcol, outer_th, cv2.LINE_AA)
-				# Secondary box is nudged outward and drawn a shade thicker than a bare
-				# line_thickness so it isn't visually swallowed by the thicker primary ring.
-				inner_th = line_thickness + 1
-				inner_corners = bg.inset_corners(corners, -1)
-				cv2.polylines(frame, [np.array(inner_corners, dtype=np.int32)], True, scol, inner_th, cv2.LINE_AA)
 				label = [(f"{primary_classes[primary_cls].upper()}", pcol)]
 				if secondary_cls is not None and 0 <= secondary_cls < len(secondary_classes):
 					label.append((f" {secondary_classes[secondary_cls]}", scol))
-
-			cv2.circle(frame, (int(head[0]), int(head[1])), int(max(3, line_thickness * 2) * 1.5), pcol, -1, cv2.LINE_AA)
-			anchor, angle_deg, align = bg.label_anchor_and_angle(corners, head)
-			bg.draw_rotated_text(frame, label, anchor, angle_deg, pcol, align=align, font_scale=font_size, thickness=line_thickness)
+				draw_oriented_detection(frame, corners, head, length, box['width'], render_style, label=label,
+										secondary_color=scol, hierarchical=True, **draw)
 		else:
 			label = f"{primary_classes[primary_cls]}"
 			if conf != -1:
 				label += f' {conf:.2f}'
-			bg.draw_oriented_box(frame, corners, head, pcol, thickness=line_thickness, label=label, label_color=pcol)
+			draw_oriented_detection(frame, corners, head, length, box['width'], render_style, label=label, **draw)
 
 
 def _draw_temp_obb_preview(frame, temp_obb):
