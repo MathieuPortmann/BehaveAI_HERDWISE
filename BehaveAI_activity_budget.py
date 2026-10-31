@@ -10,6 +10,10 @@ their individual_type set to 'stranger'.
 Outputs:
   - activity_budget_individual.csv  : one row per individual per video
   - activity_budget_suspects.csv    : one row per flagged individual with timecodes
+  - activity_budget_corrected.csv   : pooled group-member budgets, reported and
+                                      corrected by the holdout confusion matrix
+                                      (behaveai_budget_correction); written only
+                                      when evaluation/behaviour_confusion.csv exists
 
 Usage:
   Called automatically at the end of BehaveAI_classify_track.py, or directly:
@@ -65,6 +69,16 @@ def load_activity_budget_config(config_path):
         # is 0 so projects whose INI predates this key behave exactly as before;
         # the new-project template / settings GUI default it to 5.
         'min_classified_frames': int(float(d.get('ab_min_classified_frames', '0'))),
+        # Confusion-matrix correction (see behaveai_budget_correction). On by
+        # default but a no-op until the detection evaluation has written a
+        # confusion file, so the per-individual CSV never changes because of it.
+        'confusion_correction':  d.get('ab_confusion_correction', 'true').strip().lower()
+                                 in ('1', 'true', 'yes', 'on'),
+        'confusion_file':        d.get('ab_confusion_file', '').strip(),
+        'confusion_stream':      d.get('ab_confusion_stream', 'merged').strip() or 'merged',
+        'confusion_include_missed': d.get('ab_confusion_include_missed', 'true').strip().lower()
+                                    in ('1', 'true', 'yes', 'on'),
+        'confusion_min_support': int(float(d.get('ab_confusion_min_support', '30') or 30)),
     }
 
 
@@ -588,6 +602,103 @@ def compute_individual_budget(tracks, flag_info, fps, all_behaviors,
 
 
 # ---------------------------------------------------------------------------
+# Confusion-matrix correction (pooled budgets)
+# ---------------------------------------------------------------------------
+
+def _resolve_confusion_file(cfg, project_dir):
+    """Explicit ab_confusion_file (relative to the project) wins; otherwise the
+    whole-frame evaluation, then the tiled one."""
+    if cfg['confusion_file']:
+        p = cfg['confusion_file']
+        return p if os.path.isabs(p) else os.path.join(project_dir, p)
+    for name in ('behaviour_confusion.csv', 'behaviour_confusion_tiled.csv'):
+        p = os.path.join(project_dir, 'evaluation', name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(project_dir, 'evaluation', 'behaviour_confusion.csv')
+
+
+def write_corrected_budget(output_dir, project_dir, cfg, individual_rows, all_behaviors):
+    """Pool group-member seconds per scope (all / group_type / video), correct
+    them with the holdout confusion matrix, and write one tidy row per
+    scope x behaviour.
+
+    The correction is applied to POOLED time, never per individual: R is
+    estimated from a few hundred annotations, and inverting it on one animal's
+    few minutes would amplify its noise (Resheff et al. 2022 correct whole
+    budgets too). Shares exclude not_classified, which is missing measurement.
+    """
+    import behaveai_budget_correction as bc
+
+    path = _resolve_confusion_file(cfg, project_dir)
+    if not os.path.exists(path):
+        print(f"Budget correction: no confusion file ({path}); run "
+              f"BehaveAI_evaluate_detection.py first. Corrected budget not written.")
+        return
+    counts = bc.load_confusion_counts(path, cfg['confusion_stream'])
+    classes, R, support = bc.response_matrix(counts, cfg['confusion_include_missed'],
+                                             cfg['confusion_min_support'])
+    if not classes:
+        print(f"Budget correction: stream '{cfg['confusion_stream']}' not found in "
+              f"{path}. Corrected budget not written.")
+        return
+    weak = bc.weakest_classes(classes, R)
+    if weak:
+        print(f"Budget correction: correct-reading rate < 0.5 for {', '.join(weak)}; "
+              f"their corrected time is the least stable.")
+
+    members = [r for r in individual_rows if r['individual_type'] == 'group_member']
+    behaviours = [b for b in all_behaviors if b != NOT_CLASSIFIED]
+    scopes = [('all', '')]
+    scopes += [('group_type', g) for g in sorted({r['group_type'] for r in members})]
+    scopes += [('video', v) for v in sorted({r['video_filename'] for r in members})]
+
+    out_rows = []
+    for scope, value in scopes:
+        if scope == 'all':
+            rows = members
+        else:
+            key = 'group_type' if scope == 'group_type' else 'video_filename'
+            rows = [r for r in members if r[key] == value]
+        reported = {b: sum(float(r.get(f'behavior_{b}_s', 0) or 0) for r in rows)
+                    for b in behaviours}
+        corrected, is_corr, residual = bc.correct_budget(reported, classes, R)
+        rep_total = sum(reported.values())
+        cor_total = sum(corrected.values())
+        for b in behaviours:
+            o, c = reported[b], corrected[b]
+            out_rows.append({
+                'scope': scope, 'scope_value': value,
+                'n_individuals': len(rows),
+                'behavior': b,
+                'reported_s': round(o, 2),
+                'reported_share': round(o / rep_total, 4) if rep_total > 0 else '',
+                'corrected_s': round(c, 2),
+                'corrected_share': round(c / cor_total, 4) if cor_total > 0 else '',
+                'correction_factor': round(c / o, 3) if o > 0 and is_corr[b] else '',
+                'corrected': is_corr[b],
+                'holdout_support': support.get(b, ''),
+                'correct_reading_rate': (round(float(R[classes.index(b)][classes.index(b)]), 4)
+                                         if b in classes else ''),
+                'nnls_residual_s': round(residual, 2),
+                'confusion_stream': cfg['confusion_stream'],
+                'include_missed': cfg['confusion_include_missed'],
+                'confusion_file': os.path.relpath(path, project_dir),
+            })
+
+    out = os.path.join(output_dir, 'activity_budget_corrected.csv')
+    with open(out, 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=list(out_rows[0].keys()))
+        w.writeheader()
+        w.writerows(out_rows)
+    n_pass = sum(1 for b in behaviours if b not in classes)
+    print(f"Written: {out}  (confusion: {cfg['confusion_stream']} stream, "
+          f"{len(classes)} classes corrected"
+          + (f", {n_pass} passed through: fewer than {cfg['confusion_min_support']} "
+             f"holdout examples" if n_pass else '') + ")")
+
+
+# ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
 
@@ -927,6 +1038,10 @@ def run_activity_budget(config_path, fps_default=30.0):
             writer.writerows(all_individual_rows)
 
         print(f"Written: {out1}")
+
+        if cfg['confusion_correction']:
+            write_corrected_budget(output_dir, project_dir, cfg,
+                                   all_individual_rows, all_behaviors)
 
     # ── Write CSV 2: model-derived per-individual columns ─────────────────
     # Same keys (video_filename + track_id) so it joins back onto CSV 1 in one

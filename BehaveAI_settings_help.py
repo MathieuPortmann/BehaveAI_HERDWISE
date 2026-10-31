@@ -766,6 +766,33 @@ PARAM_HELP = {
                      "the entire video.",
     },
 
+    "ab_confusion_correction": {
+        "short": "Correct pooled budgets with the holdout confusion matrix (activity_budget_corrected.csv).",
+        "what": "Reported seconds o and true seconds t satisfy o = R^T t, R being P(true i -> reported j) "
+                "measured on the holdout; t is solved by non-negative least squares (Resheff et al. 2022). "
+                "Needs evaluation/behaviour_confusion.csv from the detection evaluation.",
+        "influence": "Removes the systematic bias of asymmetric errors (e.g. Stand read as Graze). Assumes "
+                     "the holdout confusion transfers to the processed videos. The per-individual CSV is "
+                     "never changed.",
+    },
+    "ab_confusion_stream": {
+        "short": "Which evaluated variant's confusion matrix to use: merged, static or motion.",
+        "what": "merged is closest to the fused label the budget counts.",
+        "influence": "Use the variant whose errors match how the budget labels were produced.",
+    },
+    "ab_confusion_min_support": {
+        "short": "Minimum holdout examples for a behaviour to be corrected.",
+        "what": "Rarer behaviours are passed through unchanged and flagged corrected = False.",
+        "influence": "Too low lets near-unreadable rare classes make the matrix singular and absorb "
+                     "large amounts of time; too high leaves more behaviours uncorrected.",
+    },
+    "ab_confusion_include_missed": {
+        "short": "Also restore time lost to missed detections.",
+        "what": "Counts unmatched ground-truth animals in each row's denominator, so R's rows sum to < 1.",
+        "influence": "On = corrects detection misses and misclassification (thesis Fig. 6); off = "
+                     "misclassification only, total time preserved.",
+    },
+
     # ---------------- Interaction ----------------
     "complex_max_dist": {
         "short": "Pairs farther apart than this on the ground (m) are not interacting.",

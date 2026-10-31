@@ -999,6 +999,22 @@ ab_min_presence_seconds = 30
 # Isotropic pixel band at the frame edge used only to REPORT which side a
 # short-presence subject entered from (explains a flag, never decides it).
 ab_edge_margin_px = 100
+# Correct pooled group-member budgets with the holdout confusion matrix
+# (Resheff et al. 2022) -> output/activity_budget_corrected.csv. No-op until
+# BehaveAI_evaluate_detection.py has written evaluation/behaviour_confusion.csv.
+ab_confusion_correction = true
+# Which evaluated variant's confusion to use: merged (closest to the fused label
+# the budget counts), static or motion.
+ab_confusion_stream = merged
+# true = also restore the time lost to animals the detector missed (Fig. 6 of the
+# thesis); false = correct misclassification only.
+ab_confusion_include_missed = true
+# Only behaviours with at least this many holdout examples are corrected; rarer
+# ones are passed through (a class read correctly ~0 % of the time makes the
+# matrix near-singular and the correction explode).
+ab_confusion_min_support = 30
+# Blank = evaluation/behaviour_confusion.csv (then _tiled). Relative to the project.
+ab_confusion_file =
 
 # === Complex behaviours / interaction features ===
 # NOTE: this layer works entirely in METRES and requires metric_enabled = true plus

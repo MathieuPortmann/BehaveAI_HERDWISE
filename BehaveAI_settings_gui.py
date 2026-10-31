@@ -660,6 +660,7 @@ class SettingsEditorApp(tk.Tk):
 
 		# Activity-budget membership gate (the control lives on the Tracking tab).
 		self.ab_min_classified_var     = tk.IntVar(value=5)
+		self.ab_confusion_correction_var = tk.BooleanVar(value=True)
 
 		# Interaction features / graph parameters
 		self.complex_max_dist_var       = tk.DoubleVar(value=15.0)
@@ -1859,6 +1860,11 @@ class SettingsEditorApp(tk.Tk):
 		# Activity-budget membership gate.
 		_track_spin('Min classified frames (group member)', 'ab_min_classified',
 					self.ab_min_classified_var, 0, 100000)
+		cb_cc = ttk.Checkbutton(tab4, text='Confusion-matrix correction of budgets  ' + 'ⓘ',
+			variable=self.ab_confusion_correction_var, command=self._set_dirty)
+		cb_cc.grid(row=k, column=0, columnspan=2, sticky='w', padx=8, pady=(6, 0)); k += 1
+		Tooltip(cb_cc, tooltip_text('ab_confusion_correction'))
+		help_line(tab4, 'ab_confusion_correction').grid(row=k, column=0, columnspan=2, sticky='w', padx=24, pady=(0, 4)); k += 1
 
 		# Drone motion correction subsection (post-processing on the tracking CSV)
 		ttk.Separator(tab4, orient='horizontal').grid(row=k, column=0, columnspan=2, sticky='ew', padx=8, pady=(10, 6)); k += 1
@@ -2539,6 +2545,7 @@ class SettingsEditorApp(tk.Tk):
 
 		# activity-budget membership gate
 		self.ab_min_classified_var.set(int(float(d.get('ab_min_classified_frames', fallback='5'))))
+		self.ab_confusion_correction_var.set(self._str_to_bool(d.get('ab_confusion_correction', fallback='true')))
 
 		# interaction features / graph
 		self.complex_max_dist_var.set(float(d.get('complex_max_interaction_distance_m', fallback='15')))
@@ -3248,6 +3255,7 @@ class SettingsEditorApp(tk.Tk):
 
 		# activity-budget membership gate
 		new_default['ab_min_classified_frames'] = str(self.ab_min_classified_var.get())
+		new_default['ab_confusion_correction'] = str(self.ab_confusion_correction_var.get()).lower()
 
 		# interaction features / graph
 		new_default['interaction_graph_enabled'] = str(self.interaction_graph_enabled_var.get()).lower()
@@ -3326,6 +3334,12 @@ class SettingsEditorApp(tk.Tk):
 		#       so a GUI save on one machine does not reset another machine's value.
 		if 'train_workers' in prev_default:
 			new_default['train_workers'] = prev_default['train_workers']
+		#   ab_confusion_* : details of the budget correction (only the on/off
+		#       switch has a widget), edited in the INI.
+		for mk in ('ab_confusion_stream', 'ab_confusion_include_missed', 'ab_confusion_file',
+				   'ab_confusion_min_support'):
+			if mk in prev_default:
+				new_default[mk] = prev_default[mk]
 
 		# ---- write kalman section (unchanged logic) ----
 		if 'kalman' not in self.cfg:

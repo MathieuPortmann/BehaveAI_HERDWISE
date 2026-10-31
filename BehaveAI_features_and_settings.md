@@ -214,7 +214,7 @@ A combined **user guide**, **README**, and **Materials & Methods source** for Be
 ### 2.8 Tracking configuration
 
 - **\[Technical\]**  
-  - *How it works:* The **Tracking** tab first selects tracker\_type (botsort | bytetrack | kalman) and then shows only the parameters that apply to the choice: for the Ultralytics trackers, tracker\_track\_high\_thresh, tracker\_track\_low\_thresh, tracker\_new\_track\_thresh, tracker\_track\_buffer, tracker\_match\_thresh and (BoT-SORT only) tracker\_gmc\_method; for the kalman tracker, match\_distance\_ratio, delete\_after\_missed and the \[kalman\] triplet process\_noise\_pos\_ratio / process\_noise\_vel\_ratio / measurement\_noise\_ratio. Stream-merging (centroid\_merge\_ratio, iou\_thresh) applies to all choices. Since v1.4.0 these distances and noises are **ratios of each animal's own body size**, not pixels; a project still holding the legacy pixel keys (match\_distance\_thresh, centroid\_merge\_thresh) is shown — and run — with them converted by the median annotated body size (behaveai\_config.resolve\_tracking\_ratios), and saving writes the ratio keys. The same tab hosts the **drone motion correction** group (§6.8), the **offline stitching** group (§6.6) and the activity-budget membership gate ab\_min\_classified\_frames.  
+  - *How it works:* The **Tracking** tab first selects tracker\_type (botsort | bytetrack | kalman) and then shows only the parameters that apply to the choice: for the Ultralytics trackers, tracker\_track\_high\_thresh, tracker\_track\_low\_thresh, tracker\_new\_track\_thresh, tracker\_track\_buffer, tracker\_match\_thresh and (BoT-SORT only) tracker\_gmc\_method; for the kalman tracker, match\_distance\_ratio, delete\_after\_missed and the \[kalman\] triplet process\_noise\_pos\_ratio / process\_noise\_vel\_ratio / measurement\_noise\_ratio. Stream-merging (centroid\_merge\_ratio, iou\_thresh) applies to all choices. Since v1.4.0 these distances and noises are **ratios of each animal's own body size**, not pixels; a project still holding the legacy pixel keys (match\_distance\_thresh, centroid\_merge\_thresh) is shown — and run — with them converted by the median annotated body size (behaveai\_config.resolve\_tracking\_ratios), and saving writes the ratio keys. The same tab hosts the **drone motion correction** group (§6.8), the **offline stitching** group (§6.6) the activity-budget membership gate ab\_min\_classified\_frames and the on/off switch of the budget correction ab\_confusion\_correction (§7.5; its other keys are edited in the INI and preserved on save).  
   - *Purpose:* Govern detection-to-track association, stream merging, offline identity re-linking and camera-motion handling from one place.  
   - *Parameters:* the keys above (see §11).  
   - *Implementation:* read by BehaveAI\_classify\_track.py into the Ultralytics tracker config or KalmanTracker.  
@@ -680,6 +680,20 @@ A combined **user guide**, **README**, and **Materials & Methods source** for Be
   - *Purpose:* Provide the final summary, keep measured and predicted results apart, and give a checkable stranger list.  
   - *Parameters:* as above.
 
+### 7.5 Confusion-matrix correction of pooled budgets (behaveai\_budget\_correction.py)
+
+- **\[Technical\]**  
+  - *How it works:* A budget built by counting per-frame predictions inherits the detector's per-class error: on the thesis holdout 31 % of true Stand is read as Graze, so Graze time is inflated and Stand time deflated whatever the overall F1. Following Resheff et al. (2022, *Methods Ecol. Evol.*, doi 10.1111/2041-210X.13862), the response matrix R\[i\]\[j\] = P(truly i → reported j) is read off the holdout confusion written by the detection evaluation (§7A.1, `evaluation/behaviour_confusion.csv`); reported seconds o and true seconds t satisfy o = Rᵀt, and t is recovered by **non-negative least squares** (scipy.optimize.nnls — a plain inverse can return negative seconds). With ab\_confusion\_include\_missed the row denominator also counts the ground-truth animals the detector missed, so R's rows sum to \< 1 and the correction also restores the time lost to missed detections (the computation behind Fig. 6 of the thesis); without it only misclassification is corrected. The correction is applied to **pooled** group-member time — per scope `all`, per `group_type` and per `video` — never per individual: R is estimated from a few hundred annotations and inverting it on one animal's few minutes would amplify its noise. Only behaviours with at least ab\_confusion\_min\_support holdout examples enter R; the others are passed through unchanged with `corrected = False`. This threshold is load-bearing, not cosmetic: a rare class the model almost never reads correctly (R\[i\]\[i\] ≈ 0) makes R near-singular, and on the thesis holdout an unrestricted correction gave Excrete (16 examples) 28 % of the budget. Restricted to the default 30, it keeps Graze, Stand and Recumbent and reproduces Fig. 6 exactly (Stand 35.3 → 56.6 %, Graze 49.1 → 29.5 %, static stream, missed animals included). Classes with a correct-reading rate below 0.5 are printed as the least stable. The per-individual CSV (§7.4) is never modified.  
+  - *Assumptions (to state wherever a corrected budget is reported):* the confusion measured on the holdout transfers to the processed videos (same protocol, flight height, season); within a class, errors do not depend on bout duration.  
+  - *Output:* **activity\_budget\_corrected.csv** — one tidy row per scope × behaviour: scope, scope\_value, n\_individuals, behavior, reported\_s, reported\_share, corrected\_s, corrected\_share, correction\_factor, corrected, holdout\_support, correct\_reading\_rate, nnls\_residual\_s, confusion\_stream, include\_missed, confusion\_file. Shares exclude not\_classified (missing measurement). Written only when a confusion file exists; otherwise the run says why.  
+  - *Not yet covered:* confidence intervals (a bootstrap over the holdout annotations) and the secondary behaviours.  
+  - *Parameters:* ab\_confusion\_correction, ab\_confusion\_stream, ab\_confusion\_include\_missed, ab\_confusion\_min\_support, ab\_confusion\_file.  
+  - *Implementation:* behaveai\_budget\_correction.load\_confusion\_counts(), response\_matrix(), correct\_budget(), weakest\_classes(); BehaveAI\_activity\_budget.write\_corrected\_budget(); numpy, scipy. Tests: tests/test\_budget\_correction.py.  
+- **\[Plain\]**  
+  - *How it works:* The model makes systematic mistakes — it often takes a standing horse for a grazing one — so simply adding up its labels gives a biased budget. Using how often each behaviour was mistaken for another on videos checked by hand, the program works back to the most likely true time spent in each behaviour, for the whole dataset, each group type and each video. Behaviours with too few hand-checked examples are left as they are.  
+  - *Purpose:* Report activity budgets corrected for the model's known errors, next to the uncorrected ones.  
+  - *Parameters:* the on/off switch, which evaluated stream to trust, whether to also restore missed animals, and the minimum number of checked examples.
+
 ---
 
 ## 7A\. EVALUATION
@@ -689,7 +703,7 @@ A combined **user guide**, **README**, and **Materials & Methods source** for Be
 ### 7A.1 Detection: dual-stream ablation (BehaveAI\_evaluate\_detection.py)
 
 - **\[Technical\]**  
-  - *How it works:* A claim that a *dual-stream* detector helps has to show what the second stream buys, so three variants are scored on the **held-out videos** (§3.9): **static-only**, **motion-only**, and **merged** (the two combined by the pipeline's own merge rule), against a class-agnostic "union of annotated animals" ground truth — animal-finding is scored before classification, because detection and classification are separate stages by design. It also reports the per-stream behaviour **classification** quality (confusion matrix + per-class F1) over matched detections. It runs on the saved annotation images (annot\_\<stream\>/images), which are exactly the frames the models were evaluated against, so no re-extraction can introduce a mismatch.  
+  - *How it works:* A claim that a *dual-stream* detector helps has to show what the second stream buys, so three variants are scored on the **held-out videos** (§3.9): **static-only**, **motion-only**, and **merged** (the two combined by the pipeline's own merge rule), against a class-agnostic "union of annotated animals" ground truth — animal-finding is scored before classification, because detection and classification are separate stages by design. It also reports the per-stream behaviour **classification** quality (confusion matrix + per-class F1) over matched detections, and writes **behaviour\_confusion.csv** (long format: stream, gt\_class, pred\_class, count) for the static, motion and **merged** variants, in which every ground-truth animal the variant missed is recorded as pred\_class = `__missed__` — the input of the budget correction (§7.5). For the merged variant each annotated animal carries one class (static label first when both streams annotated it). The missed rows are kept out of the per-class metrics, whose recall stays a matched-only classification recall. It runs on the saved annotation images (annot\_\<stream\>/images), which are exactly the frames the models were evaluated against, so no re-extraction can introduce a mismatch.  
   - *Oriented boxes:* matching uses the IoU of the rotated polygons (convex intersection, `behaveai_eval_common.iou_polygon`) instead of the envelope IoU, because the envelope hides exactly the errors OBB is meant to fix: two thin bodies crossing at 90° have identical envelopes (IoU ≈ 1) but a body IoU below 0.1. The report adds a geometry block over matched pairs — median polygon IoU, median **envelope** IoU (kept so results stay comparable with axis-aligned runs and with the literature), median and 90th-percentile **angle error**, and median relative **length error** — also written to the ablation CSV. Angles are computed in pixels, not in normalised coordinates: IoU is unchanged by separate x/y scaling but an angle is not (a 3840×2160 frame would distort it). The angle error is reported modulo 180°, because a YOLO-OBB prediction carries no head: head/tail direction is a separate classifier (§6.4b) and is scored separately.  
   - *Purpose:* Attribute detection performance to each stream, and separate finding an animal from labelling its behaviour.  
   - *Parameters:* primary\_conf\_thresh, val\_frequency (which videos are held out).  
@@ -1068,6 +1082,11 @@ Small one-purpose scripts, run by hand from a project directory.
 | ab\_analysis\_duration\_s | 0 | Analyse only the first N seconds of each clip (0 = whole clip) |
 | ab\_group\_type\_separator | \_ | Filename field separator |
 | ab\_group\_type\_field\_index | 4 | Zero-based filename field index encoding group type |
+| ab\_confusion\_correction | true | Write activity\_budget\_corrected.csv, pooled budgets corrected by the holdout confusion matrix (§7.5); no-op until evaluation/behaviour\_confusion.csv exists |
+| ab\_confusion\_stream | merged | Which evaluated variant's confusion to use: merged, static or motion |
+| ab\_confusion\_include\_missed | true | Also restore time lost to missed detections (false = misclassification only) |
+| ab\_confusion\_min\_support | 30 | Minimum holdout examples for a behaviour to be corrected; rarer ones pass through |
+| ab\_confusion\_file | (blank) | Confusion CSV, relative to the project; blank = evaluation/behaviour\_confusion.csv, then \_tiled |
 
 ---
 
@@ -1132,9 +1151,11 @@ projects/
     │                                     activity_budget_individual.csv
     │                                     activity_budget_predicted.csv
     │                                     activity_budget_suspects.csv
+    │                                     activity_budget_corrected.csv    (§7.5)
     │                                     (mining_targets.csv moved to mined_frames/, §3.1A)
     │                                     det_*.mp4 / det_*.csv            (live)
     ├── evaluation/                    ← detection / tracking / geometry evaluation reports
+    │                                     (behaviour_confusion.csv feeds the budget correction)
     │
     ├── annot_static/
     │   ├── images/{train,val}/

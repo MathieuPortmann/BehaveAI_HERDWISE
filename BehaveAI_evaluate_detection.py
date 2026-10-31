@@ -41,6 +41,10 @@ Outputs (under <project>/evaluation/):
   detection_report.txt          -- human-readable summary
   detection_stream_ablation.csv -- static/motion/merged P/R/F1/AP (the headline)
   detection_by_class.csv        -- per-stream, per-class classification metrics
+  behaviour_confusion.csv       -- long-format confusion per stream (static,
+                                   motion, merged) INCLUDING missed animals;
+                                   read by the activity budget's confusion-matrix
+                                   correction (behaveai_budget_correction)
 
 With --models tiled (or an INI where sahi_enabled_* is on) it instead scores
 model_primary_*_tiled with SAHI sliced inference and writes the same three files
@@ -59,6 +63,7 @@ from behaveai_config import (
 	load_stream_training_config, stream_label_classes, resolve_tracking_ratios,
 )
 from behaveai_holdout import is_holdout_video, video_label_for_annotation
+from behaveai_budget_correction import MISSED
 
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.bmp')
 
@@ -383,6 +388,10 @@ def main():
 	# per-stream classification confusion: {(gt_class, pred_class): count}
 	cls_conf = {'static': {}, 'motion': {}}
 	cls_gt_support = {'static': {}, 'motion': {}}
+	# Confusion for the budget correction: same matching, plus the animals each
+	# variant missed (pred_class = MISSED), and the merged variant -- the one
+	# closest to the fused label the budget actually counts.
+	budget_conf = {'static': {}, 'motion': {}, 'merged': {}}
 	n_frames = 0
 
 	for key in all_keys:
@@ -446,12 +455,18 @@ def main():
 		# Per-stream classification over matched detections
 		_accumulate_classification(static_gt, static_dets, a.iou, cls_conf['static'], cls_gt_support['static'])
 		_accumulate_classification(motion_gt, motion_dets, a.iou, cls_conf['motion'], cls_gt_support['motion'])
+		_accumulate_classification(static_gt, static_dets, a.iou, budget_conf['static'], {},
+								   count_missed=True)
+		_accumulate_classification(motion_gt, motion_dets, a.iou, budget_conf['motion'], {},
+								   count_missed=True)
+		_accumulate_classification(_dedup_labelled(static_gt + motion_gt, a.iou), merged, a.iou,
+								   budget_conf['merged'], {}, count_missed=True)
 		n_frames += 1
 
 	_write_outputs(project_dir, config_path, a, conf_thresh, centroid_merge_ratio, iou_thresh,
 				   dominant_source, val_frequency, n_frames, n_gt_union, det,
 				   cls_conf, cls_gt_support, static_classes, motion_classes,
-				   variant='tiled' if use_tiled else 'plain')
+				   variant='tiled' if use_tiled else 'plain', budget_conf=budget_conf)
 
 
 def _accumulate_geometry(out, gt, pred, matches, frame_wh):
@@ -473,19 +488,35 @@ def _accumulate_geometry(out, gt, pred, matches, frame_wh):
 					ec.length_error_rel(g, p, frame_wh)))
 
 
-def _accumulate_classification(gt, preds, iou_thr, conf_dict, support):
+def _accumulate_classification(gt, preds, iou_thr, conf_dict, support, count_missed=False):
 	"""Match preds to same-stream GT boxes; record (gt_class, pred_class) pairs.
 	Classification is scored only over matched detections (detection recall is
-	reported separately in the ablation table)."""
+	reported separately in the ablation table). With count_missed, every unmatched
+	GT animal is also recorded as (gt_class, MISSED) -- kept out of the metric
+	dicts so recall there stays a matched-only classification recall."""
 	gt_boxes = [b for _, b in gt]
 	gt_cls = [c for c, _ in gt]
 	pred_boxes = _boxes(preds)
-	matches, _, _ = ec.greedy_match(gt_boxes, pred_boxes, thr=iou_thr, iou_fn=ec.iou_any)
+	matches, used_gt, _ = ec.greedy_match(gt_boxes, pred_boxes, thr=iou_thr, iou_fn=ec.iou_any)
 	for gi, pi, _ in matches:
 		gc = gt_cls[gi]
 		pc = preds[pi]['primary_class']
 		conf_dict[(gc, pc)] = conf_dict.get((gc, pc), 0) + 1
 		support[gc] = support.get(gc, 0) + 1
+	if count_missed:
+		for gi, gc in enumerate(gt_cls):
+			if gi not in used_gt:
+				conf_dict[(gc, MISSED)] = conf_dict.get((gc, MISSED), 0) + 1
+
+
+def _dedup_labelled(gt, thr):
+	"""dedup_boxes for (class, box) pairs: one labelled GT animal per box,
+	static label first, so the merged variant is scored against one class each."""
+	kept = []
+	for c, b in gt:
+		if all(ec.iou_any(b, k) < thr for _, k in kept):
+			kept.append((c, b))
+	return kept
 
 
 def _median(xs):
@@ -514,7 +545,7 @@ def _class_metrics(conf_dict, classes):
 def _write_outputs(project_dir, config_path, args, conf_thresh, centroid_merge_ratio, iou_thresh,
 				   dominant_source, val_frequency, n_frames, n_gt_union, det,
 				   cls_conf, cls_gt_support, static_classes, motion_classes,
-				   variant='plain'):
+				   variant='plain', budget_conf=None):
 	eval_dir = ec.ensure_eval_dir(project_dir)
 	# Tag the tiled run's files so a SAHI/no-SAHI ablation keeps both sides
 	# instead of the second run silently overwriting the first.
@@ -616,6 +647,15 @@ def _write_outputs(project_dir, config_path, args, conf_thresh, centroid_merge_r
 										  'recall_ci_high', 'f1'])
 		w.writeheader()
 		w.writerows(by_class_rows)
+	if budget_conf is not None:
+		conf_name = f'behaviour_confusion{tag}.csv'
+		with open(os.path.join(eval_dir, conf_name), 'w', newline='', encoding='utf-8') as f:
+			w = csv.writer(f)
+			w.writerow(['stream', 'gt_class', 'pred_class', 'count'])
+			for stream in ('static', 'motion', 'merged'):
+				for (gc, pc), n in sorted(budget_conf[stream].items()):
+					w.writerow([stream, gc, pc, n])
+		names = names + (conf_name,)
 
 	print(report)
 	print(f"Wrote {', '.join(names)} -> {eval_dir}")
